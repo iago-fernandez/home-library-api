@@ -1,120 +1,119 @@
 # Home Library API
 
-A high-performance, asynchronous REST API engineered for physical asset management. Built with **Rust**, **Axum**, and **PostgreSQL**, this backend features an advanced dynamic query engine and an asynchronous external metadata proxy. It is specifically designed to be deployed on a dedicated **[homelab](https://github.com/iago-fernandez/homelab)** environment, providing a centralized, highly efficient, and private inventory system.
+Asynchronous REST API for personal library management built with Rust, Axum, Tokio, SQLx, and PostgreSQL. Designed to run in Docker alongside [home-library-app](https://github.com/iago-fernandez/home-library-app) inside a self-hosted [homelab](https://github.com/iago-fernandez/homelab) environment.
 
 [![Status](https://img.shields.io/badge/status-stable-green?style=flat-square)](https://github.com/iago-fernandez/home-library-api/releases)
-[![Language](https://img.shields.io/badge/language-Rust%20-dea584?style=flat-square)](https://www.rust-lang.org/)
+[![Language](https://img.shields.io/badge/language-Rust-dea584?style=flat-square)](https://www.rust-lang.org/)
 [![Framework](https://img.shields.io/badge/framework-Axum-8a2be2?style=flat-square)](https://github.com/tokio-rs/axum)
 [![Database](https://img.shields.io/badge/database-PostgreSQL-336791?style=flat-square)](https://www.postgresql.org/)
-[![Deployment](https://img.shields.io/badge/deployment-Docker%20-2496ed?style=flat-square)](Dockerfile)
+[![Deployment](https://img.shields.io/badge/deployment-Docker-2496ed?style=flat-square)](Dockerfile)
 [![License](https://img.shields.io/badge/license-MIT-orange?style=flat-square)](LICENSE)
 
-## Core Engineering
+## Architecture
 
-Designed with a strict focus on memory safety, temporal efficiency, and architectural cleanliness:
-
-* **Asynchronous I/O:** Built on top of the Tokio runtime and Axum web framework to handle highly concurrent network requests with minimal thread-blocking overhead.
-* **Compile-Time SQL Verification:** Utilizes SQLx to ensure all database queries and schema architectures are strictly validated against the PostgreSQL database during the compilation phase, eliminating runtime syntax errors.
-* **Cryptographic Security:** Implements state-of-the-art Argon2 password hashing algorithms for secure user authentication, issuing HTTP-Only compatible JWTs for stateless authorization.
-* **Dynamic Query Engine:** Implements a custom parameter parsing algorithm that maps URL operational suffixes (e.g., `_gte`, `_contains`) directly to optimized PostgreSQL operators, allowing for infinite combinations of filters in a single request.
-* **External Metadata Proxy:** Integrates `reqwest` to asynchronously resolve exact ISBNs and search terms against the Open Library API, streamlining data entry via a unified backend proxy.
-* **Multi-Tenant Architecture:** The system fundamentally isolates user data through a unified `Library` abstraction, allowing for robust permission models and shared library access between multiple authenticated users.
-* **Clean Code Philosophy:** Relies on strict typing, idiomatic Rust paradigms (let-chaining), and expressive naming conventions in place of redundant comments.
+* **Asynchronous Runtime:** Built on Tokio and Axum with `tower-http` middleware for CORS, tracing, response compression, and static cover serving.
+* **Compile-Time SQL Verification:** Uses SQLx (`0.8`) with offline query metadata (`.sqlx/`) so PostgreSQL queries and schemas are verified at compile time, and runs migrations automatically on startup.
+* **Authentication and Multi-Library Isolation:** Uses Argon2 password hashing (`argon2`), stateless JWT bearer tokens, CLI user management (`create-user`, `update-password`), and per-library membership roles.
+* **Dynamic Query Engine:** Parses URL operator suffixes (`_contains`, `_starts`, `_ends`, `_exact`, `_gt`, `_gte`, `_lt`, `_lte`, `_empty`) into parameterized PostgreSQL queries with pagination and deterministic sorting.
+* **External Metadata Proxy:** Uses `reqwest` to query and sanitize book metadata from Open Library by ISBN, identifier, or search terms.
+* **Cover Uploads and Exports:** Supports multipart cover uploads transcoded to WebP (`image`), plus CSV, XML, and dynamically formatted landscape PDF exports (`genpdf`).
 
 ## Deployment Topology
 
-This system is engineered to run as an isolated, containerized service.
-
-* **Multi-Stage Containerization:** The `Dockerfile` implements a multi-stage build process. The heavy Rust compiler and source code exist only in the builder stage. Only the compiled, highly optimized binary (~80MB) is passed to the final Debian Slim runtime image, keeping the host system clean of development dependencies.
-* **Homelab Integration:** Orchestrated via `docker-compose`, the API and the PostgreSQL database run on an internal Docker network with persistent volumes. The API port (`3000`) is exposed locally and accessed remotely via a secure Wireguard VPN connection, leaving port `443` completely free for public-facing services.
+* **Multi-Stage Docker Build:** Compiles the Rust release binary in the builder stage and copies only the compiled executable and font assets into a minimal `debian:bookworm-slim` runtime image.
+* **Container Orchestration:** Runs with PostgreSQL over an internal Docker network via `docker-compose.yml` with persistent volumes for database state and uploaded cover images.
 
 ## Project Structure
 
-The repository maintains a strict separation of concerns between network routing, data transfer objects, external integrations, and database interactions:
-
 ```text
 home-library-api/
+├── .sqlx/                  # Offline SQLx compile-time query metadata
+├── fonts/                  # Roboto font files for PDF export
+├── migrations/             # PostgreSQL SQLx migrations
 ├── src/
-│   ├── handlers.rs         # HTTP request/response logic and Axum extractors
-│   ├── integration.rs      # Asynchronous external API proxy (Open Library)
-│   ├── main.rs             # Application entry point, router, and middleware setup
-│   ├── models.rs           # Data Transfer Objects (DTOs) and Serde serialization
-│   └── repository.rs       # SQLx database operations and dynamic query builder
-├── .env                    # Environment variables (Database URL)
-├── .gitignore              # Version control exclusion rules
-├── Cargo.lock              # Deterministic dependency tree
-├── Cargo.toml              # Rust package and dependency configurations
-├── CONTRIBUTING.md         # Engineering and pull request standards
-├── docker-compose.yml      # Multi-container orchestration (API + DB)
-├── Dockerfile              # Multi-stage build definition
-└── README.md               # Project documentation
-````
-
-## Installation & Build
-
-To deploy this architecture locally or on a homelab server, ensure you have **Docker** and **Docker Compose** installed.
-
-```bash
-# Clone the repository
-git clone https://github.com/iago-fernandez/home-library-api.git
-cd home-library-api
-
-# Launch the infrastructure
-docker compose up -d --build
-
-# Optional: Clean up dangling builder images to save disk space
-docker image prune -f
+│   ├── auth.rs             # Argon2 password hashing and JWT helpers
+│   ├── handlers.rs         # HTTP handlers, uploads, and CSV/XML/PDF exports
+│   ├── integration.rs      # Asynchronous Open Library metadata proxy
+│   ├── main.rs             # Entry point, CLI commands, router, and middleware
+│   ├── models.rs           # Request/response DTOs and filter models
+│   └── repository.rs       # SQLx database queries and dynamic filter builder
+├── .env.example            # Environment variable template
+├── Cargo.lock
+├── Cargo.toml
+├── CONTRIBUTING.md
+├── docker-compose.yml
+├── Dockerfile
+├── LICENSE
+└── README.md
 ```
 
-The API will be instantly available on `http://localhost:3000`.
+## Installation and Build
 
-## API Interface
+Ensure Docker and Docker Compose are installed, then copy `.env.example` to `.env` and start the stack:
 
-### Standard Operations
+```bash
+git clone https://github.com/iago-fernandez/home-library-api.git
+cd home-library-api
+cp .env.example .env
+docker compose up -d --build
+```
 
-### Authentication & Authorization
+The API listens on port `3000` by default (configurable via `PORT`).
 
-* `POST /auth/login`: Issue an Argon2 validated JWT for subsequent stateless requests.
-* `GET /api/users/me`: Fetch the current authenticated user's profile data.
-* `PUT /api/users/me`: Update the current authenticated user's profile data.
+### CLI User Management
 
-### Library Management
+```bash
+cargo run -- create-user <username> <password>
+cargo run -- update-password <username> <new_password>
+```
 
-* `GET /api/libraries`: Fetch all libraries the authenticated user has access to.
-* `POST /api/libraries`: Create a new personal library.
-* `GET /api/libraries/:id/members`: Fetch all members with access to a specific library.
-* `POST /api/libraries/:id/share`: Grant another user access to the library (View/Edit roles).
+## API Endpoints
 
-### Physical Asset Operations
+### Authentication and Profile
+* `POST /auth/login`: Authenticate with Argon2 credentials and issue a JWT.
+* `PUT /api/users/me`: Update the authenticated user's profile.
 
-* `GET /api/books`: Retrieve the inventory for a specified library. Supports pagination (`limit`, `offset`) and sorting (`sort_by`, `sort_order`).
-* `POST /api/books`: Register a new physical asset.
-* `PUT /api/books/:id`: Update an existing record.
-* `DELETE /api/books/:id`: Remove a record from the database.
-* `POST /api/upload/cover`: Securely upload and store custom cover image binaries.
+### Libraries
+* `GET /api/libraries`: List libraries accessible to the authenticated user.
+* `POST /api/libraries`: Create a new library.
+* `PUT /api/libraries/{id}`: Update library metadata.
+* `DELETE /api/libraries/{id}`: Delete a library.
+* `GET /api/libraries/{id}/members`: List library members.
+* `POST /api/libraries/{id}/members`: Add or share access with another user.
+* `DELETE /api/libraries/{id}/members/{user_id}`: Remove a member from a library.
 
-### External Metadata Resolution
+### Books and Covers
+* `GET /api/books`: Query library inventory with dynamic filters, pagination (`limit`, `offset`), and sorting (`sort_by`, `sort_order`).
+* `POST /api/books`: Create a new book record.
+* `PUT /api/books/{id}`: Replace an existing book record.
+* `PATCH /api/books/{id}`: Partially update a book record.
+* `DELETE /api/books/{id}`: Delete a book record and its stored cover file.
+* `POST /api/books/batch-delete`: Delete multiple books in a single request.
+* `POST /api/upload/cover`: Upload and transcode a cover image to WebP (served under `/static`).
 
-* `GET /api/lookup/search?q=term`: Retrieve an array of potential book matches based on authors or titles.
-* `GET /api/lookup/autocomplete?field=...`: Dynamically suggest taxonomy terms based on the existing database.
+### Metadata Lookup and Export
+* `GET /api/lookup/metadata/{identifier}`: Resolve metadata by ISBN or external identifier.
+* `GET /api/lookup/search?q=term`: Search external book metadata by title or author.
+* `GET /api/lookup/autocomplete?field=...`: Suggest existing catalog values for a field.
+* `POST /api/export/csv`: Export filtered inventory as CSV.
+* `POST /api/export/xml`: Export filtered inventory as XML.
+* `POST /api/export/pdf`: Export filtered inventory as a landscape PDF.
 
-## Advanced Query Engine Syntax
+## Query Filter Syntax
 
-The `GET /books` endpoint supports appending operational suffixes to column names for complex filtering without requiring redundant endpoints:
+`GET /api/books` supports operational suffixes on filterable columns:
 
 * **Text Matching:** `_contains`, `_starts`, `_ends`, `_exact`
-* **Numeric Evaluation:** `_gt`, `_gte`, `_lt`, `_lte`
+* **Numeric Comparison:** `_gt`, `_gte`, `_lt`, `_lte`
 * **Nullability:** `_empty=true` or `_empty=false`
 
-*Example Request:*
-
 ```http
-GET /books?title_starts=Harry&page_count_gte=200&personal_notes_empty=true
+GET /api/books?title_starts=Harry&page_count_gte=200&personal_notes_empty=true
 ```
 
 ## Contributing
 
-Contributions must adhere to strict idiomatic Rust standards and the Clean Code philosophy. Please review the [CONTRIBUTING.md](CONTRIBUTING.md) file for branching strategies and Conventional Commits guidelines.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for Rust style standards, branching conventions, and Conventional Commits guidelines.
 
 ## License
 

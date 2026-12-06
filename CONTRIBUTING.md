@@ -6,7 +6,7 @@ Thank you for your interest in improving the Home Library API. This repository s
 
 To maintain a robust backend architecture, all contributions must adhere to the following:
 
-* **Idiomatic Rust (Edition 2024):** Utilize modern language features such as let-chaining. Ensure all code passes `cargo fmt` and `cargo clippy` without warnings.
+* **Idiomatic Rust (Edition 2024):** Use modern language features such as let-chaining. Ensure all code passes `cargo fmt` and `cargo clippy` without warnings.
 * **Clean Code Philosophy:** The code must be self-documenting through expressive variable naming, strict typing, and modularity. Avoid writing redundant comments that explain *what* the code does. Comments should only be used to explain *why* a highly complex or unusual architectural decision was made.
 * **Error Handling:** Never use `.unwrap()` or `.expect()` in production business logic. Propagate errors gracefully using the `?` operator and map them to appropriate Axum HTTP Status Codes.
 * **Separation of Concerns:** Maintain the structural integrity of the project. Network routing belongs in `handlers.rs`, database interactions in `repository.rs`, and external requests in `integration.rs`.
