@@ -4,19 +4,19 @@ mod integration;
 mod models;
 mod repository;
 
-use axum::{extract::DefaultBodyLimit,
-
-    routing::{delete, get, post, put},
+use axum::{
     Router,
+    extract::DefaultBodyLimit,
+    routing::{delete, get, post, put},
 };
 use dotenvy::dotenv;
 use sqlx::postgres::PgPoolOptions;
 use std::env;
 use std::time::Duration;
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
-use tower_http::compression::CompressionLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[tokio::main]
@@ -51,20 +51,25 @@ async fn main() {
             let username = &args[2];
             let password = &args[3];
             let hash = auth::hash_password(password).expect("Hashing failed");
-            let user_id: uuid::Uuid = sqlx::query_scalar("INSERT INTO users (username, password_hash) VALUES ($1, $2) RETURNING id")
-                .bind(username)
-                .bind(&hash)
-                .fetch_one(&pool)
-                .await
-                .expect("Failed to insert user (maybe username already exists?)");
-            
+            let user_id: uuid::Uuid = sqlx::query_scalar(
+                "INSERT INTO users (username, password_hash) VALUES ($1, $2) RETURNING id",
+            )
+            .bind(username)
+            .bind(&hash)
+            .fetch_one(&pool)
+            .await
+            .expect("Failed to insert user (maybe username already exists?)");
+
             sqlx::query("INSERT INTO libraries (name, owner_id) VALUES ('Main Library', $1)")
                 .bind(user_id)
                 .execute(&pool)
                 .await
                 .expect("Failed to create default library");
-                
-            println!("User '{}' created successfully with ID: {}", username, user_id);
+
+            println!(
+                "User '{}' created successfully with ID: {}",
+                username, user_id
+            );
             return;
         } else if args[1] == "update-password" && args.len() == 4 {
             let username = &args[2];
@@ -102,17 +107,42 @@ async fn main() {
         ]);
 
     let app = Router::new()
-
         .route("/auth/login", post(handlers::login))
         .route("/api/users/me", put(handlers::update_profile))
-        .route("/api/books", get(handlers::get_all_books).post(handlers::create_book))
-        .route("/api/books/{id}", delete(handlers::delete_book).put(handlers::update_book).patch(handlers::patch_book))
-        .route("/api/books/batch-delete", post(handlers::delete_books_batch))
-        .route("/api/libraries", get(handlers::get_libraries).post(handlers::create_library))
-        .route("/api/libraries/{id}", put(handlers::update_library).delete(handlers::delete_library))
-        .route("/api/libraries/{id}/members", get(handlers::get_library_members).post(handlers::add_library_member))
-        .route("/api/libraries/{id}/members/{user_id}", delete(handlers::remove_library_member))
-        .route("/api/lookup/metadata/{identifier}", get(handlers::lookup_metadata))
+        .route(
+            "/api/books",
+            get(handlers::get_all_books).post(handlers::create_book),
+        )
+        .route(
+            "/api/books/{id}",
+            delete(handlers::delete_book)
+                .put(handlers::update_book)
+                .patch(handlers::patch_book),
+        )
+        .route(
+            "/api/books/batch-delete",
+            post(handlers::delete_books_batch),
+        )
+        .route(
+            "/api/libraries",
+            get(handlers::get_libraries).post(handlers::create_library),
+        )
+        .route(
+            "/api/libraries/{id}",
+            put(handlers::update_library).delete(handlers::delete_library),
+        )
+        .route(
+            "/api/libraries/{id}/members",
+            get(handlers::get_library_members).post(handlers::add_library_member),
+        )
+        .route(
+            "/api/libraries/{id}/members/{user_id}",
+            delete(handlers::remove_library_member),
+        )
+        .route(
+            "/api/lookup/metadata/{identifier}",
+            get(handlers::lookup_metadata),
+        )
         .route("/api/lookup/search", get(handlers::search_metadata))
         .route("/api/lookup/autocomplete", get(handlers::get_autocomplete))
         .route("/api/upload/cover", post(handlers::upload_cover))

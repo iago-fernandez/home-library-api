@@ -1,12 +1,12 @@
 use axum::{
     Json,
+    body::Body,
     extract::{Multipart, Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
-    body::Body,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, FromRow};
+use sqlx::{FromRow, PgPool};
 use std::io::Cursor;
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
@@ -16,15 +16,15 @@ use crate::{
     auth::{self, Claims},
     integration,
     models::{
-        AuthRequest, AuthResponse, BatchDeleteRequest, Book, BookFilterQuery,
-        BookMetadataResponse, CreateBookDto, ExportRequest, PaginatedBooks, UserDto,
-        UpdateUserDto, UpdateBookPartialDto, CreateLibraryDto, UpdateLibraryDto,
-        Library, LibraryMember, ShareLibraryDto,
+        AuthRequest, AuthResponse, BatchDeleteRequest, Book, BookFilterQuery, BookMetadataResponse,
+        CreateBookDto, CreateLibraryDto, ExportRequest, Library, LibraryMember, PaginatedBooks,
+        ShareLibraryDto, UpdateBookPartialDto, UpdateLibraryDto, UpdateUserDto, UserDto,
     },
     repository,
 };
 
-static PDF_FONT_FAMILY: std::sync::OnceLock<genpdf::fonts::FontFamily<genpdf::fonts::FontData>> = std::sync::OnceLock::new();
+static PDF_FONT_FAMILY: std::sync::OnceLock<genpdf::fonts::FontFamily<genpdf::fonts::FontData>> =
+    std::sync::OnceLock::new();
 
 fn format_date(date_str: &str, fmt: Option<&String>, field_name: &str) -> String {
     if field_name == "publish_date" || field_name == "original_publish_date" {
@@ -69,7 +69,11 @@ struct CleanTableDecorator {
 
 impl CleanTableDecorator {
     fn new(is_header: bool) -> Self {
-        Self { num_columns: 0, num_rows: 0, is_header }
+        Self {
+            num_columns: 0,
+            num_rows: 0,
+            is_header,
+        }
     }
 }
 
@@ -89,13 +93,13 @@ impl genpdf::elements::CellDecorator for CleanTableDecorator {
     ) {
         let size = area.size();
         let mut style = genpdf::style::Style::default();
-        
+
         if self.is_header {
             style.set_color(genpdf::style::Color::Rgb(0, 0, 0));
         } else {
             style.set_color(genpdf::style::Color::Rgb(220, 220, 220));
         }
-        
+
         area.draw_line(
             vec![
                 genpdf::Position::new(0, size.height),
@@ -113,30 +117,34 @@ struct UserAuthRecord {
     password_hash: String,
 }
 
-
-
 pub async fn login(
     State(pool): State<PgPool>,
     Json(payload): Json<AuthRequest>,
 ) -> Result<Json<AuthResponse>, (StatusCode, String)> {
     let record = sqlx::query_as::<_, UserAuthRecord>(
-        "SELECT id, username, password_hash FROM users WHERE username = $1"
+        "SELECT id, username, password_hash FROM users WHERE username = $1",
     )
-        .bind(&payload.username)
-        .fetch_optional(&pool)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .bind(&payload.username)
+    .fetch_optional(&pool)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    if let Some(user) = record {
-        if auth::verify_password(&user.password_hash, &payload.password) {
-            let token = auth::create_jwt(user.id).map_err(|e| {
-                (StatusCode::INTERNAL_SERVER_ERROR, format!("Token creation failed: {}", e))
-            })?;
-            return Ok(Json(AuthResponse {
-                token,
-                user: UserDto { id: user.id, username: user.username },
-            }));
-        }
+    if let Some(user) = record
+        && auth::verify_password(&user.password_hash, &payload.password)
+    {
+        let token = auth::create_jwt(user.id).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Token creation failed: {}", e),
+            )
+        })?;
+        return Ok(Json(AuthResponse {
+            token,
+            user: UserDto {
+                id: user.id,
+                username: user.username,
+            },
+        }));
     }
 
     Err((StatusCode::UNAUTHORIZED, "Invalid credentials".to_string()))
@@ -160,14 +168,25 @@ pub async fn update_profile(
     }
 
     if let Some(ref password) = payload.password {
-        let hash = auth::hash_password(password).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Hashing error: {}", e)))?;
-        if has_fields { query.push(", "); }
+        let hash = auth::hash_password(password).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Hashing error: {}", e),
+            )
+        })?;
+        if has_fields {
+            query.push(", ");
+        }
         query.push("password_hash = ").push_bind(hash);
     }
 
     query.push(" WHERE id = ").push_bind(claims.sub);
 
-    let result = query.build().execute(&pool).await.map_err(|_| (StatusCode::CONFLICT, "Username likely in use".to_string()))?;
+    let result = query
+        .build()
+        .execute(&pool)
+        .await
+        .map_err(|_| (StatusCode::CONFLICT, "Username likely in use".to_string()))?;
 
     if result.rows_affected() > 0 {
         Ok(StatusCode::OK)
@@ -183,7 +202,10 @@ pub async fn get_all_books(
 ) -> Result<Json<PaginatedBooks>, (StatusCode, String)> {
     match repository::fetch_books(&pool, filters, claims.sub).await {
         Ok(paginated) => Ok(Json(paginated)),
-        Err(error) => Err((StatusCode::INTERNAL_SERVER_ERROR, format!("Database error: {}", error))),
+        Err(error) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Database error: {}", error),
+        )),
     }
 }
 
@@ -194,7 +216,10 @@ pub async fn create_book(
 ) -> Result<(StatusCode, Json<Book>), (StatusCode, String)> {
     match repository::create_book(&pool, payload, claims.sub).await {
         Ok(book) => Ok((StatusCode::CREATED, Json(book))),
-        Err(error) => Err((StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to create book: {}", error))),
+        Err(error) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to create book: {}", error),
+        )),
     }
 }
 
@@ -205,9 +230,16 @@ pub async fn delete_book(
 ) -> Result<StatusCode, (StatusCode, String)> {
     match repository::delete_book(&pool, id).await {
         Ok(rows_affected) => {
-            if rows_affected > 0 { Ok(StatusCode::NO_CONTENT) } else { Err((StatusCode::NOT_FOUND, "Book not found".to_string())) }
+            if rows_affected > 0 {
+                Ok(StatusCode::NO_CONTENT)
+            } else {
+                Err((StatusCode::NOT_FOUND, "Book not found".to_string()))
+            }
         }
-        Err(error) => Err((StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to delete book: {}", error))),
+        Err(error) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to delete book: {}", error),
+        )),
     }
 }
 
@@ -220,12 +252,17 @@ pub async fn update_book(
     match repository::update_book(&pool, id, payload, claims.sub).await {
         Ok(Some(book)) => Ok(Json(book)),
         Ok(None) => Err((StatusCode::NOT_FOUND, "Book not found".to_string())),
-        Err(error) => Err((StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to update book: {}", error))),
+        Err(error) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to update book: {}", error),
+        )),
     }
 }
 
 #[derive(Deserialize)]
-pub struct SearchQuery { pub q: String }
+pub struct SearchQuery {
+    pub q: String,
+}
 
 pub async fn lookup_metadata(
     _claims: Claims,
@@ -233,7 +270,10 @@ pub async fn lookup_metadata(
 ) -> Result<Json<BookMetadataResponse>, (StatusCode, String)> {
     match integration::fetch_metadata(&identifier).await {
         Ok(metadata) => Ok(Json(metadata)),
-        Err(_) => Err((StatusCode::BAD_GATEWAY, "Failed to connect to provider".to_string())),
+        Err(_) => Err((
+            StatusCode::BAD_GATEWAY,
+            "Failed to connect to provider".to_string(),
+        )),
     }
 }
 
@@ -243,7 +283,10 @@ pub async fn search_metadata(
 ) -> Result<Json<Vec<BookMetadataResponse>>, (StatusCode, String)> {
     match integration::search_metadata_by_query(&query.q).await {
         Ok(results) => Ok(Json(results)),
-        Err(_) => Err((StatusCode::BAD_GATEWAY, "Failed to connect to provider".to_string())),
+        Err(_) => Err((
+            StatusCode::BAD_GATEWAY,
+            "Failed to connect to provider".to_string(),
+        )),
     }
 }
 
@@ -259,9 +302,20 @@ pub async fn get_autocomplete(
     State(pool): State<PgPool>,
     Query(query): Query<AutocompleteQuery>,
 ) -> Result<Json<Vec<String>>, (StatusCode, String)> {
-    match repository::fetch_autocomplete_suggestions(&pool, &query.field, &query.q, query.limit, claims.sub).await {
+    match repository::fetch_autocomplete_suggestions(
+        &pool,
+        &query.field,
+        &query.q,
+        query.limit,
+        claims.sub,
+    )
+    .await
+    {
         Ok(results) => Ok(Json(results)),
-        Err(error) => Err((StatusCode::INTERNAL_SERVER_ERROR, format!("Database error: {}", error))),
+        Err(error) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Database error: {}", error),
+        )),
     }
 }
 
@@ -272,42 +326,77 @@ pub async fn delete_books_batch(
 ) -> Result<StatusCode, (StatusCode, String)> {
     match repository::delete_books_batch(&pool, payload.ids).await {
         Ok(rows_affected) => {
-            if rows_affected > 0 { Ok(StatusCode::NO_CONTENT) } else { Err((StatusCode::NOT_FOUND, "No books found".to_string())) }
+            if rows_affected > 0 {
+                Ok(StatusCode::NO_CONTENT)
+            } else {
+                Err((StatusCode::NOT_FOUND, "No books found".to_string()))
+            }
         }
-        Err(error) => Err((StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to delete batch: {}", error))),
+        Err(error) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to delete batch: {}", error),
+        )),
     }
 }
 
 #[derive(Serialize)]
-pub struct UploadResponse { pub url: String }
+pub struct UploadResponse {
+    pub url: String,
+}
 
 pub async fn upload_cover(
     _claims: Claims,
     mut multipart: Multipart,
 ) -> Result<Json<UploadResponse>, (StatusCode, String)> {
-    while let Some(field) = multipart.next_field().await.map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))? {
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    {
         if field.name() == Some("cover") {
-            let data = field.bytes().await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            if data.len() > 5 * 1024 * 1024 { return Err((StatusCode::PAYLOAD_TOO_LARGE, "Limit is 5MB".to_string())); }
+            let data = field
+                .bytes()
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            if data.len() > 5 * 1024 * 1024 {
+                return Err((StatusCode::PAYLOAD_TOO_LARGE, "Limit is 5MB".to_string()));
+            }
 
             let data_vec = data.to_vec();
             let webp_data = tokio::task::spawn_blocking(move || {
                 let img = image::load_from_memory(&data_vec).map_err(|_| "Invalid image")?;
                 let img = img.resize(600, 900, image::imageops::FilterType::Lanczos3);
                 let mut buffer = Cursor::new(Vec::new());
-                img.write_to(&mut buffer, image::ImageFormat::WebP).map_err(|_| "Failed encoding")?;
+                img.write_to(&mut buffer, image::ImageFormat::WebP)
+                    .map_err(|_| "Failed encoding")?;
                 Ok::<Vec<u8>, &'static str>(buffer.into_inner())
-            }).await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Panic".to_string()))?.map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            })
+            .await
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Panic".to_string()))?
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
 
             let file_uuid = Uuid::new_v4().to_string();
             let relative_dir = format!("uploads/{}/{}", &file_uuid[0..2], &file_uuid[2..4]);
-            tokio::fs::create_dir_all(&relative_dir).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            tokio::fs::create_dir_all(&relative_dir)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
             let file_path = format!("{}/{}.webp", relative_dir, file_uuid);
-            let mut file = File::create(&file_path).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            file.write_all(&webp_data).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let mut file = File::create(&file_path)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            file.write_all(&webp_data)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-            return Ok(Json(UploadResponse { url: format!("/static/{}/{}/{}.webp", &file_uuid[0..2], &file_uuid[2..4], file_uuid) }));
+            return Ok(Json(UploadResponse {
+                url: format!(
+                    "/static/{}/{}/{}.webp",
+                    &file_uuid[0..2],
+                    &file_uuid[2..4],
+                    file_uuid
+                ),
+            }));
         }
     }
     Err((StatusCode::BAD_REQUEST, "No cover field".to_string()))
@@ -318,14 +407,32 @@ pub async fn export_csv(
     State(pool): State<PgPool>,
     Json(payload): Json<ExportRequest>,
 ) -> impl IntoResponse {
-    let books_result = repository::fetch_all_for_export(&pool, &payload.filters, payload.specific_ids, claims.sub).await;
-    let requested_columns: Vec<String> = if payload.columns.is_empty() { vec!["id".to_string(), "title".to_string()] } else { payload.columns.into_iter().filter(|c| c != "cover_url").collect() };
+    let books_result =
+        repository::fetch_all_for_export(&pool, &payload.filters, payload.specific_ids, claims.sub)
+            .await;
+    let requested_columns: Vec<String> = if payload.columns.is_empty() {
+        vec!["id".to_string(), "title".to_string()]
+    } else {
+        payload
+            .columns
+            .into_iter()
+            .filter(|c| c != "cover_url")
+            .collect()
+    };
 
     let mut csv_data = String::from("\u{FEFF}");
-    
-    let header_row: Vec<String> = requested_columns.iter().map(|col| {
-        payload.column_labels.as_ref().and_then(|m| m.get(col)).cloned().unwrap_or_else(|| col.replace("_", " ").to_uppercase())
-    }).collect();
+
+    let header_row: Vec<String> = requested_columns
+        .iter()
+        .map(|col| {
+            payload
+                .column_labels
+                .as_ref()
+                .and_then(|m| m.get(col))
+                .cloned()
+                .unwrap_or_else(|| col.replace("_", " ").to_uppercase())
+        })
+        .collect();
     csv_data.push_str(&header_row.join(";"));
     csv_data.push('\n');
 
@@ -341,12 +448,23 @@ pub async fn export_csv(
                         } else {
                             s.to_string()
                         }
-                    },
-                    Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).collect::<Vec<&str>>().join(", "),
+                    }
+                    Some(serde_json::Value::Array(a)) => a
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<&str>>()
+                        .join(", "),
                     Some(serde_json::Value::Number(n)) => n.to_string(),
-                    Some(serde_json::Value::Bool(b)) => if *b { "Yes".to_string() } else { "No".to_string() },
+                    Some(serde_json::Value::Bool(b)) => {
+                        if *b {
+                            "Yes".to_string()
+                        } else {
+                            "No".to_string()
+                        }
+                    }
                     _ => "".to_string(),
-                }.replace("\"", "\"\"");
+                }
+                .replace("\"", "\"\"");
                 row_values.push(format!("\"{}\"", cell_val));
             }
             csv_data.push_str(&row_values.join(";"));
@@ -354,12 +472,35 @@ pub async fn export_csv(
         }
     }
 
-    ([(axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8"), (axum::http::header::CONTENT_DISPOSITION, "attachment; filename=\"export.csv\"")], Body::from(csv_data))
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"export.csv\"",
+            ),
+        ],
+        Body::from(csv_data),
+    )
 }
 
-pub async fn export_xml(claims: Claims, State(pool): State<PgPool>, Json(payload): Json<ExportRequest>) -> impl IntoResponse {
-    let books_result = repository::fetch_all_for_export(&pool, &payload.filters, payload.specific_ids, claims.sub).await;
-    let requested_columns: Vec<String> = if payload.columns.is_empty() { vec!["id".to_string(), "title".to_string()] } else { payload.columns.into_iter().filter(|c| c != "cover_url").collect() };
+pub async fn export_xml(
+    claims: Claims,
+    State(pool): State<PgPool>,
+    Json(payload): Json<ExportRequest>,
+) -> impl IntoResponse {
+    let books_result =
+        repository::fetch_all_for_export(&pool, &payload.filters, payload.specific_ids, claims.sub)
+            .await;
+    let requested_columns: Vec<String> = if payload.columns.is_empty() {
+        vec!["id".to_string(), "title".to_string()]
+    } else {
+        payload
+            .columns
+            .into_iter()
+            .filter(|c| c != "cover_url")
+            .collect()
+    };
 
     let mut xml_data = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<books>\n");
     if let Ok(books) = books_result {
@@ -374,14 +515,32 @@ pub async fn export_xml(claims: Claims, State(pool): State<PgPool>, Json(payload
                         } else {
                             s.to_string()
                         }
-                    },
-                    Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).collect::<Vec<&str>>().join(", "),
+                    }
+                    Some(serde_json::Value::Array(a)) => a
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<&str>>()
+                        .join(", "),
                     Some(serde_json::Value::Number(n)) => n.to_string(),
-                    Some(serde_json::Value::Bool(b)) => if *b { "Yes".to_string() } else { "No".to_string() },
+                    Some(serde_json::Value::Bool(b)) => {
+                        if *b {
+                            "Yes".to_string()
+                        } else {
+                            "No".to_string()
+                        }
+                    }
                     _ => "".to_string(),
                 };
-                let safe_val = cell_val.replace("<", "&lt;").replace(">", "&gt;").replace("&", "&amp;");
-                let label = payload.column_labels.as_ref().and_then(|m| m.get(col)).cloned().unwrap_or_else(|| col.clone());
+                let safe_val = cell_val
+                    .replace("<", "&lt;")
+                    .replace(">", "&gt;")
+                    .replace("&", "&amp;");
+                let label = payload
+                    .column_labels
+                    .as_ref()
+                    .and_then(|m| m.get(col))
+                    .cloned()
+                    .unwrap_or_else(|| col.clone());
                 // XML tags can't have spaces, so replace spaces with underscores if using labels
                 let tag_name = label.replace(" ", "_").to_lowercase();
                 xml_data.push_str(&format!("    <{}>{}</{}>\n", tag_name, safe_val, tag_name));
@@ -390,23 +549,54 @@ pub async fn export_xml(claims: Claims, State(pool): State<PgPool>, Json(payload
         }
     }
     xml_data.push_str("</books>\n");
-    ([(axum::http::header::CONTENT_TYPE, "application/xml; charset=utf-8"), (axum::http::header::CONTENT_DISPOSITION, "attachment; filename=\"export.xml\"")], Body::from(xml_data))
+    (
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/xml; charset=utf-8",
+            ),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"export.xml\"",
+            ),
+        ],
+        Body::from(xml_data),
+    )
 }
 
-pub async fn export_pdf(claims: Claims, State(pool): State<PgPool>, Json(payload): Json<ExportRequest>) -> impl IntoResponse {
-    let books_result = repository::fetch_all_for_export(&pool, &payload.filters, payload.specific_ids, claims.sub).await;
-    let requested_columns: Vec<String> = if payload.columns.is_empty() { vec!["title".to_string()] } else { payload.columns.into_iter().filter(|c| c != "cover_url").collect() };
+pub async fn export_pdf(
+    claims: Claims,
+    State(pool): State<PgPool>,
+    Json(payload): Json<ExportRequest>,
+) -> impl IntoResponse {
+    let books_result =
+        repository::fetch_all_for_export(&pool, &payload.filters, payload.specific_ids, claims.sub)
+            .await;
+    let requested_columns: Vec<String> = if payload.columns.is_empty() {
+        vec!["title".to_string()]
+    } else {
+        payload
+            .columns
+            .into_iter()
+            .filter(|c| c != "cover_url")
+            .collect()
+    };
 
-    let font_family = PDF_FONT_FAMILY.get_or_init(|| {
-        genpdf::fonts::from_files("fonts", "Roboto", None).expect("Failed to load fonts")
-    }).clone();
+    let font_family = PDF_FONT_FAMILY
+        .get_or_init(|| {
+            genpdf::fonts::from_files("fonts", "Roboto", None).expect("Failed to load fonts")
+        })
+        .clone();
 
     let mut doc = genpdf::Document::new(font_family);
-    doc.set_paper_size(genpdf::Size { width: genpdf::Mm::from(297.0), height: genpdf::Mm::from(210.0) });
+    doc.set_paper_size(genpdf::Size {
+        width: genpdf::Mm::from(297.0),
+        height: genpdf::Mm::from(210.0),
+    });
 
     let requested_columns_clone = requested_columns.clone();
     let column_labels_clone = payload.column_labels.clone();
-    
+
     let font_size = match requested_columns.len() {
         0..=5 => 10,
         6..=8 => 9,
@@ -418,20 +608,23 @@ pub async fn export_pdf(claims: Claims, State(pool): State<PgPool>, Json(payload
     let mut decorator = genpdf::SimplePageDecorator::new();
     decorator.set_margins(10);
     decorator.set_header(move |_page| {
-        let mut header_table = genpdf::elements::TableLayout::new(vec![1; requested_columns_clone.len()]);
+        let mut header_table =
+            genpdf::elements::TableLayout::new(vec![1; requested_columns_clone.len()]);
         header_table.set_cell_decorator(CleanTableDecorator::new(true));
         let mut header_row = header_table.row();
         for col in &requested_columns_clone {
-            let label = column_labels_clone.as_ref().and_then(|m| m.get(col)).cloned().unwrap_or_else(|| col.replace("_", " ").to_uppercase());
-            
+            let label = column_labels_clone
+                .as_ref()
+                .and_then(|m| m.get(col))
+                .cloned()
+                .unwrap_or_else(|| col.replace("_", " ").to_uppercase());
+
             let paragraph = genpdf::elements::Paragraph::new(label);
-            
-            header_row.push_element(
-                genpdf::elements::PaddedElement::new(
-                    paragraph,
-                    genpdf::Margins::trbl(1.5, 1.0, 1.5, 1.0)
-                )
-            );
+
+            header_row.push_element(genpdf::elements::PaddedElement::new(
+                paragraph,
+                genpdf::Margins::trbl(1.5, 1.0, 1.5, 1.0),
+            ));
         }
         header_row.push().unwrap_or_default();
         header_table
@@ -453,18 +646,26 @@ pub async fn export_pdf(claims: Claims, State(pool): State<PgPool>, Json(payload
                         } else {
                             s.to_string()
                         }
-                    },
-                    Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).collect::<Vec<&str>>().join(", "),
+                    }
+                    Some(serde_json::Value::Array(a)) => a
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<&str>>()
+                        .join(", "),
                     Some(serde_json::Value::Number(n)) => n.to_string(),
-                    Some(serde_json::Value::Bool(b)) => if *b { "Yes".to_string() } else { "No".to_string() },
+                    Some(serde_json::Value::Bool(b)) => {
+                        if *b {
+                            "Yes".to_string()
+                        } else {
+                            "No".to_string()
+                        }
+                    }
                     _ => "".to_string(),
                 };
-                row.push_element(
-                    genpdf::elements::PaddedElement::new(
-                        genpdf::elements::Paragraph::new(cell_val),
-                        genpdf::Margins::trbl(1.5, 1.0, 1.5, 1.0)
-                    )
-                );
+                row.push_element(genpdf::elements::PaddedElement::new(
+                    genpdf::elements::Paragraph::new(cell_val),
+                    genpdf::Margins::trbl(1.5, 1.0, 1.5, 1.0),
+                ));
             }
             row.push().unwrap_or_default();
         }
@@ -473,8 +674,22 @@ pub async fn export_pdf(claims: Claims, State(pool): State<PgPool>, Json(payload
     doc.push(table);
     let mut buffer = Cursor::new(Vec::new());
     match doc.render(&mut buffer) {
-        Ok(_) => ([(axum::http::header::CONTENT_TYPE, "application/pdf"), (axum::http::header::CONTENT_DISPOSITION, "attachment; filename=\"export.pdf\"")], Body::from(buffer.into_inner())).into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to render PDF".to_string()).into_response()
+        Ok(_) => (
+            [
+                (axum::http::header::CONTENT_TYPE, "application/pdf"),
+                (
+                    axum::http::header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"export.pdf\"",
+                ),
+            ],
+            Body::from(buffer.into_inner()),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to render PDF".to_string(),
+        )
+            .into_response(),
     }
 }
 
@@ -487,7 +702,10 @@ pub async fn patch_book(
     match repository::patch_book(&pool, id, payload, claims.sub).await {
         Ok(Some(book)) => Ok(Json(book)),
         Ok(None) => Err((StatusCode::NOT_FOUND, "Book not found".to_string())),
-        Err(error) => Err((StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to patch book: {}", error))),
+        Err(error) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to patch book: {}", error),
+        )),
     }
 }
 
@@ -536,7 +754,7 @@ pub async fn delete_library(
             } else {
                 Err(StatusCode::NOT_FOUND)
             }
-        },
+        }
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
@@ -578,7 +796,7 @@ pub async fn remove_library_member(
             } else {
                 Err(StatusCode::NOT_FOUND)
             }
-        },
+        }
         Err(sqlx::Error::RowNotFound) => Err(StatusCode::NOT_FOUND),
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
