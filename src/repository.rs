@@ -1,4 +1,7 @@
-use crate::models::{Book, BookFilterQuery, CreateBookDto, PaginatedBooks, QueryAST, UpdateBookPartialDto, Library, CreateLibraryDto, UpdateLibraryDto, LibraryMember, ShareLibraryDto};
+use crate::models::{
+    Book, BookFilterQuery, CreateBookDto, CreateLibraryDto, Library, LibraryMember, PaginatedBooks,
+    QueryAST, ShareLibraryDto, UpdateBookPartialDto, UpdateLibraryDto,
+};
 use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
 use uuid::Uuid;
 
@@ -10,7 +13,7 @@ pub async fn fetch_books(
     let mut query: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT b.*, ubi.read_status, ubi.rating, ubi.personal_notes, ubi.reading_notes, ubi.date_started, ubi.date_finished \
          FROM books b \
-         LEFT JOIN user_book_interactions ubi ON b.id = ubi.book_id AND ubi.user_id = "
+         LEFT JOIN user_book_interactions ubi ON b.id = ubi.book_id AND ubi.user_id = ",
     );
     query.push_bind(user_id);
     query.push(" WHERE b.library_id IN (SELECT l.id FROM libraries l LEFT JOIN library_members lm ON l.id = lm.library_id WHERE l.owner_id = ");
@@ -22,7 +25,7 @@ pub async fn fetch_books(
     let mut count_query: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT COUNT(*) \
          FROM books b \
-         LEFT JOIN user_book_interactions ubi ON b.id = ubi.book_id AND ubi.user_id = "
+         LEFT JOIN user_book_interactions ubi ON b.id = ubi.book_id AND ubi.user_id = ",
     );
     count_query.push_bind(user_id);
     count_query.push(" WHERE b.library_id IN (SELECT l.id FROM libraries l LEFT JOIN library_members lm ON l.id = lm.library_id WHERE l.owner_id = ");
@@ -45,7 +48,7 @@ pub async fn fetch_books(
     if let Some(limit) = query_params.limit {
         query.push(" LIMIT ").push_bind(limit.clamp(1, 100000));
     }
-    
+
     if let Some(offset) = query_params.offset {
         query.push(" OFFSET ").push_bind(offset.max(0));
     }
@@ -77,47 +80,120 @@ pub async fn fetch_book_by_id(
         .await
 }
 
-pub fn apply_filters<'a>(query_params: &'a BookFilterQuery, query: &mut QueryBuilder<'a, Postgres>) {
-    if let Some(query_str) = &query_params.query {
-        if let Ok(ast) = serde_json::from_str::<QueryAST>(query_str) {
-            query.push(" AND (");
-            build_query_recursive(&ast, query);
-            query.push(")");
-        }
+pub fn apply_filters<'a>(
+    query_params: &'a BookFilterQuery,
+    query: &mut QueryBuilder<'a, Postgres>,
+) {
+    if let Some(query_str) = &query_params.query
+        && let Ok(ast) = serde_json::from_str::<QueryAST>(query_str)
+    {
+        query.push(" AND (");
+        build_query_recursive(&ast, query);
+        query.push(")");
     }
 }
 
-pub fn apply_sorting<'a>(query_params: &'a BookFilterQuery, query: &mut QueryBuilder<'a, Postgres>) {
+pub fn apply_sorting<'a>(
+    query_params: &'a BookFilterQuery,
+    query: &mut QueryBuilder<'a, Postgres>,
+) {
     let allowed_sort_columns = [
-        "catalog_number", "title", "page_count", "rating", "publish_date",
-        "created_at", "updated_at", "purchase_price", "authors", "publisher",
-        "isbn_13", "location_room", "location_bookcase", "subtitle", "original_title",
-        "translators", "illustrators", "original_publish_date", "isbn_10", "oclc_number",
-        "open_library_id", "edition", "edition_number", "printing_number", "original_edition",
-        "is_first_edition", "collection_name", "volume_in_collection", "series_name",
-        "volume_in_series", "book_format", "dimension_length", "dimension_width", "dimension_depth", "weight", "language",
-        "original_language", "subjects", "genres", "target_audience", "purchase_date",
-        "store_or_vendor", "acquisition_type", "location_property", "location_shelf",
-        "location_position", "condition_state", "read_status", "date_started",
-        "date_finished", "is_loaned", "loaned_to", "loan_date", "expected_return_date",
-        "description", "table_of_contents", "personal_notes", "reading_notes"
+        "catalog_number",
+        "title",
+        "page_count",
+        "rating",
+        "publish_date",
+        "created_at",
+        "updated_at",
+        "purchase_price",
+        "authors",
+        "publisher",
+        "isbn_13",
+        "location_room",
+        "location_bookcase",
+        "subtitle",
+        "original_title",
+        "translators",
+        "illustrators",
+        "original_publish_date",
+        "isbn_10",
+        "oclc_number",
+        "open_library_id",
+        "edition",
+        "edition_number",
+        "printing_number",
+        "original_edition",
+        "is_first_edition",
+        "collection_name",
+        "volume_in_collection",
+        "series_name",
+        "volume_in_series",
+        "book_format",
+        "dimension_length",
+        "dimension_width",
+        "dimension_depth",
+        "weight",
+        "language",
+        "original_language",
+        "subjects",
+        "genres",
+        "target_audience",
+        "purchase_date",
+        "store_or_vendor",
+        "acquisition_type",
+        "location_property",
+        "location_shelf",
+        "location_position",
+        "condition_state",
+        "read_status",
+        "date_started",
+        "date_finished",
+        "is_loaned",
+        "loaned_to",
+        "loan_date",
+        "expected_return_date",
+        "description",
+        "table_of_contents",
+        "personal_notes",
+        "reading_notes",
     ];
 
     let sort_col = query_params.sort_by.as_deref().unwrap_or("created_at");
-    let final_sort_col = if allowed_sort_columns.contains(&sort_col) { sort_col } else { "created_at" };
-    let prefix = if ["rating"].contains(&final_sort_col) { "ubi" } else { "b" };
-    let order = if query_params.sort_order.as_deref() == Some("asc") { "ASC" } else { "DESC" };
+    let final_sort_col = if allowed_sort_columns.contains(&sort_col) {
+        sort_col
+    } else {
+        "created_at"
+    };
+    let prefix = if ["rating"].contains(&final_sort_col) {
+        "ubi"
+    } else {
+        "b"
+    };
+    let order = if query_params.sort_order.as_deref() == Some("asc") {
+        "ASC"
+    } else {
+        "DESC"
+    };
 
-    query.push(format!(" ORDER BY {}.{} {} NULLS LAST, b.id ASC ", prefix, final_sort_col, order));
+    query.push(format!(
+        " ORDER BY {}.{} {} NULLS LAST, b.id ASC ",
+        prefix, final_sort_col, order
+    ));
 }
 
 pub fn build_query_recursive(ast: &QueryAST, query: &mut QueryBuilder<Postgres>) {
     match ast {
-        QueryAST::Condition { field, operator, value } => apply_condition(field, operator, value, query),
+        QueryAST::Condition {
+            field,
+            operator,
+            value,
+        } => apply_condition(field, operator, value, query),
         QueryAST::And { nodes } => {
             query.push("(");
             for (i, node) in nodes.iter().enumerate() {
-                if i > 0 { query.push(" AND "); }
+                if i > 0 {
+                    query.push(" AND ");
+                }
                 build_query_recursive(node, query);
             }
             query.push(")");
@@ -125,7 +201,9 @@ pub fn build_query_recursive(ast: &QueryAST, query: &mut QueryBuilder<Postgres>)
         QueryAST::Or { nodes } => {
             query.push("(");
             for (i, node) in nodes.iter().enumerate() {
-                if i > 0 { query.push(" OR "); }
+                if i > 0 {
+                    query.push(" OR ");
+                }
                 build_query_recursive(node, query);
             }
             query.push(")");
@@ -138,91 +216,283 @@ pub fn build_query_recursive(ast: &QueryAST, query: &mut QueryBuilder<Postgres>)
     }
 }
 
-pub fn apply_condition(field: &str, operator: &str, value: &str, query: &mut QueryBuilder<Postgres>) {
+pub fn apply_condition(
+    field: &str,
+    operator: &str,
+    value: &str,
+    query: &mut QueryBuilder<Postgres>,
+) {
     if field == "search" {
         let term = format!("%{}%", value);
-        query.push(" (b.title ILIKE ").push_bind(term.clone())
-            .push(" OR b.original_title ILIKE ").push_bind(term).push(") ");
+        query
+            .push(" (b.title ILIKE ")
+            .push_bind(term.clone())
+            .push(" OR b.original_title ILIKE ")
+            .push_bind(term)
+            .push(") ");
         return;
     }
 
     if field == "author" || field == "authors" {
-        query.push(" array_to_string(b.authors, ', ') ILIKE ").push_bind(format!("%{}%", value));
+        query
+            .push(" array_to_string(b.authors, ', ') ILIKE ")
+            .push_bind(format!("%{}%", value));
         return;
     }
 
-    let ubi_fields = ["read_status", "rating", "personal_notes", "reading_notes", "date_started", "date_finished"];
-    let prefix = if ubi_fields.contains(&field) { "ubi" } else { "b" };
+    let ubi_fields = [
+        "read_status",
+        "rating",
+        "personal_notes",
+        "reading_notes",
+        "date_started",
+        "date_finished",
+    ];
+    let prefix = if ubi_fields.contains(&field) {
+        "ubi"
+    } else {
+        "b"
+    };
     let full_field = format!("{}.{}", prefix, field);
 
-    let text_columns = ["title", "subtitle", "original_title", "publisher", "collection_name", "series_name", "description", "table_of_contents", "public_notes", "personal_notes", "reading_notes", "location_property", "location_room", "location_bookcase", "location_shelf", "loaned_to"];
-    let exact_string_columns = ["read_status", "book_format", "condition_state", "target_audience", "language", "original_language", "store_or_vendor", "acquisition_type", "isbn_13", "isbn_10", "oclc_number", "open_library_id", "edition", "original_edition"];
-    let int_columns = ["catalog_number", "page_count", "edition_number", "printing_number", "rating", "volume_in_collection", "volume_in_series", "location_position"];
-    let float_columns = ["purchase_price", "weight", "dimension_length", "dimension_width", "dimension_depth"];
-    let date_columns = ["publish_date", "original_publish_date", "purchase_date", "date_started", "date_finished", "loan_date", "expected_return_date", "created_at", "updated_at"];
+    let text_columns = [
+        "title",
+        "subtitle",
+        "original_title",
+        "publisher",
+        "collection_name",
+        "series_name",
+        "description",
+        "table_of_contents",
+        "public_notes",
+        "personal_notes",
+        "reading_notes",
+        "location_property",
+        "location_room",
+        "location_bookcase",
+        "location_shelf",
+        "loaned_to",
+    ];
+    let exact_string_columns = [
+        "read_status",
+        "book_format",
+        "condition_state",
+        "target_audience",
+        "language",
+        "original_language",
+        "store_or_vendor",
+        "acquisition_type",
+        "isbn_13",
+        "isbn_10",
+        "oclc_number",
+        "open_library_id",
+        "edition",
+        "original_edition",
+    ];
+    let int_columns = [
+        "catalog_number",
+        "page_count",
+        "edition_number",
+        "printing_number",
+        "rating",
+        "volume_in_collection",
+        "volume_in_series",
+        "location_position",
+    ];
+    let float_columns = [
+        "purchase_price",
+        "weight",
+        "dimension_length",
+        "dimension_width",
+        "dimension_depth",
+    ];
+    let date_columns = [
+        "publish_date",
+        "original_publish_date",
+        "purchase_date",
+        "date_started",
+        "date_finished",
+        "loan_date",
+        "expected_return_date",
+        "created_at",
+        "updated_at",
+    ];
     let boolean_columns = ["is_first_edition", "is_loaned"];
 
     if text_columns.contains(&field) || exact_string_columns.contains(&field) {
         match operator {
-            "_contains" => { query.push(format!(" {} ILIKE ", full_field)).push_bind(format!("%{}%", value)); }
-            "_contains_case" => { query.push(format!(" {} LIKE ", full_field)).push_bind(format!("%{}%", value)); }
-            "_starts" => { query.push(format!(" {} ILIKE ", full_field)).push_bind(format!("{}%", value)); }
-            "_starts_case" => { query.push(format!(" {} LIKE ", full_field)).push_bind(format!("{}%", value)); }
-            "_ends" => { query.push(format!(" {} ILIKE ", full_field)).push_bind(format!("%{}", value)); }
-            "_ends_case" => { query.push(format!(" {} LIKE ", full_field)).push_bind(format!("%{}", value)); }
-            "_exact" => { query.push(format!(" {} = ", full_field)).push_bind(value.to_string()); }
-            "_empty" => {
-                if value == "true" { query.push(format!(" ({} IS NULL OR {} = '') ", full_field, full_field)); }
-                else { query.push(format!(" ({} IS NOT NULL AND {} != '') ", full_field, full_field)); }
+            "_contains" => {
+                query
+                    .push(format!(" {} ILIKE ", full_field))
+                    .push_bind(format!("%{}%", value));
             }
-            _ => { query.push(format!(" {} ILIKE ", full_field)).push_bind(format!("%{}%", value)); }
+            "_contains_case" => {
+                query
+                    .push(format!(" {} LIKE ", full_field))
+                    .push_bind(format!("%{}%", value));
+            }
+            "_starts" => {
+                query
+                    .push(format!(" {} ILIKE ", full_field))
+                    .push_bind(format!("{}%", value));
+            }
+            "_starts_case" => {
+                query
+                    .push(format!(" {} LIKE ", full_field))
+                    .push_bind(format!("{}%", value));
+            }
+            "_ends" => {
+                query
+                    .push(format!(" {} ILIKE ", full_field))
+                    .push_bind(format!("%{}", value));
+            }
+            "_ends_case" => {
+                query
+                    .push(format!(" {} LIKE ", full_field))
+                    .push_bind(format!("%{}", value));
+            }
+            "_exact" => {
+                query
+                    .push(format!(" {} = ", full_field))
+                    .push_bind(value.to_string());
+            }
+            "_empty" => {
+                if value == "true" {
+                    query.push(format!(" ({} IS NULL OR {} = '') ", full_field, full_field));
+                } else {
+                    query.push(format!(
+                        " ({} IS NOT NULL AND {} != '') ",
+                        full_field, full_field
+                    ));
+                }
+            }
+            _ => {
+                query
+                    .push(format!(" {} ILIKE ", full_field))
+                    .push_bind(format!("%{}%", value));
+            }
         }
     } else if int_columns.contains(&field) {
         if let Ok(num_val) = value.parse::<i32>() {
             match operator {
-                "_gt" => { query.push(format!(" {} > ", full_field)).push_bind(num_val); }
-                "_gte" => { query.push(format!(" {} >= ", full_field)).push_bind(num_val); }
-                "_lt" => { query.push(format!(" {} < ", full_field)).push_bind(num_val); }
-                "_lte" => { query.push(format!(" {} <= ", full_field)).push_bind(num_val); }
-                _ => { query.push(format!(" {} = ", full_field)).push_bind(num_val); }
+                "_gt" => {
+                    query.push(format!(" {} > ", full_field)).push_bind(num_val);
+                }
+                "_gte" => {
+                    query
+                        .push(format!(" {} >= ", full_field))
+                        .push_bind(num_val);
+                }
+                "_lt" => {
+                    query.push(format!(" {} < ", full_field)).push_bind(num_val);
+                }
+                "_lte" => {
+                    query
+                        .push(format!(" {} <= ", full_field))
+                        .push_bind(num_val);
+                }
+                _ => {
+                    query.push(format!(" {} = ", full_field)).push_bind(num_val);
+                }
             }
-        } else { query.push(" 1=0 "); }
-        } else if float_columns.contains(&field) {
+        } else {
+            query.push(" 1=0 ");
+        }
+    } else if float_columns.contains(&field) {
         if let Ok(num_val) = value.parse::<f32>() {
             match operator {
-                "_gt" => { query.push(format!(" {} > ", full_field)).push_bind(num_val); }
-                "_gte" => { query.push(format!(" {} >= ", full_field)).push_bind(num_val); }
-                "_lt" => { query.push(format!(" {} < ", full_field)).push_bind(num_val); }
-                "_lte" => { query.push(format!(" {} <= ", full_field)).push_bind(num_val); }
-                _ => { query.push(format!(" {} = ", full_field)).push_bind(num_val); }
+                "_gt" => {
+                    query.push(format!(" {} > ", full_field)).push_bind(num_val);
+                }
+                "_gte" => {
+                    query
+                        .push(format!(" {} >= ", full_field))
+                        .push_bind(num_val);
+                }
+                "_lt" => {
+                    query.push(format!(" {} < ", full_field)).push_bind(num_val);
+                }
+                "_lte" => {
+                    query
+                        .push(format!(" {} <= ", full_field))
+                        .push_bind(num_val);
+                }
+                _ => {
+                    query.push(format!(" {} = ", full_field)).push_bind(num_val);
+                }
             }
-        } else { query.push(" 1=0 "); }
+        } else {
+            query.push(" 1=0 ");
+        }
     } else if date_columns.contains(&field) {
         let mut parsed_date = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").ok();
-        
-        if parsed_date.is_none() && value.len() == 4 {
-            if let Ok(year) = value.parse::<i32>() {
-                parsed_date = chrono::NaiveDate::from_ymd_opt(year, 1, 1);
-            }
+
+        if parsed_date.is_none()
+            && value.len() == 4
+            && let Ok(year) = value.parse::<i32>()
+        {
+            parsed_date = chrono::NaiveDate::from_ymd_opt(year, 1, 1);
         }
 
         if let Some(date_val) = parsed_date {
             match operator {
-                "_gt" => { query.push(format!(" {} > ", full_field)).push_bind(date_val); }
-                "_gte" => { query.push(format!(" {} >= ", full_field)).push_bind(date_val); }
-                "_lt" => { query.push(format!(" {} < ", full_field)).push_bind(date_val); }
-                "_lte" => { query.push(format!(" {} <= ", full_field)).push_bind(date_val); }
-                _ => { query.push(format!(" {} = ", full_field)).push_bind(date_val); }
+                "_gt" => {
+                    query
+                        .push(format!(" {} > ", full_field))
+                        .push_bind(date_val);
+                }
+                "_gte" => {
+                    query
+                        .push(format!(" {} >= ", full_field))
+                        .push_bind(date_val);
+                }
+                "_lt" => {
+                    query
+                        .push(format!(" {} < ", full_field))
+                        .push_bind(date_val);
+                }
+                "_lte" => {
+                    query
+                        .push(format!(" {} <= ", full_field))
+                        .push_bind(date_val);
+                }
+                _ => {
+                    query
+                        .push(format!(" {} = ", full_field))
+                        .push_bind(date_val);
+                }
             }
         } else if let Ok(datetime_val) = chrono::DateTime::parse_from_rfc3339(value) {
             match operator {
-                "_gt" => { query.push(format!(" {} > ", full_field)).push_bind(datetime_val.naive_utc()); }
-                "_gte" => { query.push(format!(" {} >= ", full_field)).push_bind(datetime_val.naive_utc()); }
-                "_lt" => { query.push(format!(" {} < ", full_field)).push_bind(datetime_val.naive_utc()); }
-                "_lte" => { query.push(format!(" {} <= ", full_field)).push_bind(datetime_val.naive_utc()); }
-                _ => { query.push(format!(" {} = ", full_field)).push_bind(datetime_val.naive_utc()); }
+                "_gt" => {
+                    query
+                        .push(format!(" {} > ", full_field))
+                        .push_bind(datetime_val.naive_utc());
+                }
+                "_gte" => {
+                    query
+                        .push(format!(" {} >= ", full_field))
+                        .push_bind(datetime_val.naive_utc());
+                }
+                "_lt" => {
+                    query
+                        .push(format!(" {} < ", full_field))
+                        .push_bind(datetime_val.naive_utc());
+                }
+                "_lte" => {
+                    query
+                        .push(format!(" {} <= ", full_field))
+                        .push_bind(datetime_val.naive_utc());
+                }
+                _ => {
+                    query
+                        .push(format!(" {} = ", full_field))
+                        .push_bind(datetime_val.naive_utc());
+                }
             }
-        } else { query.push(" 1=0 "); }
+        } else {
+            query.push(" 1=0 ");
+        }
     } else if boolean_columns.contains(&field) {
         if value == "true" {
             query.push(format!(" {} = TRUE ", full_field));
@@ -246,10 +516,12 @@ pub async fn create_book(
     let library_id = match payload.library_id {
         Some(id) => id,
         None => {
-            sqlx::query_scalar("SELECT id FROM libraries WHERE owner_id = $1 ORDER BY created_at ASC LIMIT 1")
-                .bind(user_id)
-                .fetch_one(&mut *tx)
-                .await?
+            sqlx::query_scalar(
+                "SELECT id FROM libraries WHERE owner_id = $1 ORDER BY created_at ASC LIMIT 1",
+            )
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await?
         }
     };
 
@@ -285,23 +557,23 @@ pub async fn create_book(
         .bind(&payload.translators)
         .bind(&payload.illustrators)
         .bind(&payload.publisher)
-        .bind(&payload.publish_date)
-        .bind(&payload.original_publish_date)
+        .bind(payload.publish_date)
+        .bind(payload.original_publish_date)
         .bind(&payload.edition)
-        .bind(&payload.edition_number)
-        .bind(&payload.printing_number)
+        .bind(payload.edition_number)
+        .bind(payload.printing_number)
         .bind(&payload.original_edition)
-        .bind(&payload.is_first_edition)
+        .bind(payload.is_first_edition)
         .bind(&payload.collection_name)
-        .bind(&payload.volume_in_collection)
+        .bind(payload.volume_in_collection)
         .bind(&payload.series_name)
-        .bind(&payload.volume_in_series)
+        .bind(payload.volume_in_series)
         .bind(&payload.book_format)
-        .bind(&payload.page_count)
-        .bind(&payload.dimension_length)
-        .bind(&payload.dimension_width)
-        .bind(&payload.dimension_depth)
-        .bind(&payload.weight)
+        .bind(payload.page_count)
+        .bind(payload.dimension_length)
+        .bind(payload.dimension_width)
+        .bind(payload.dimension_depth)
+        .bind(payload.weight)
         .bind(&payload.language)
         .bind(&payload.original_language)
         .bind(&payload.subjects)
@@ -310,21 +582,21 @@ pub async fn create_book(
         .bind(&payload.description)
         .bind(&payload.table_of_contents)
         .bind(&payload.cover_url)
-        .bind(&payload.purchase_date)
-        .bind(&payload.purchase_price)
+        .bind(payload.purchase_date)
+        .bind(payload.purchase_price)
         .bind(&payload.store_or_vendor)
         .bind(&payload.acquisition_type)
         .bind(&payload.location_property)
         .bind(&payload.location_room)
         .bind(&payload.location_bookcase)
         .bind(&payload.location_shelf)
-        .bind(&payload.location_position)
+        .bind(payload.location_position)
         .bind(&payload.condition_state)
         .bind(&payload.public_notes)
-        .bind(&payload.is_loaned)
+        .bind(payload.is_loaned)
         .bind(&payload.loaned_to)
-        .bind(&payload.loan_date)
-        .bind(&payload.expected_return_date)
+        .bind(payload.loan_date)
+        .bind(payload.expected_return_date)
         .fetch_one(&mut *tx)
         .await?;
 
@@ -337,12 +609,12 @@ pub async fn create_book(
     )
         .bind(user_id)
         .bind(book_id)
-        .bind(&payload.read_status.unwrap_or_else(|| "unread".to_string()))
-        .bind(&payload.rating)
+        .bind(payload.read_status.unwrap_or_else(|| "unread".to_string()))
+        .bind(payload.rating)
         .bind(&payload.personal_notes)
         .bind(&payload.reading_notes)
-        .bind(&payload.date_started)
-        .bind(&payload.date_finished)
+        .bind(payload.date_started)
+        .bind(payload.date_finished)
         .execute(&mut *tx)
         .await?;
 
@@ -362,15 +634,13 @@ pub async fn delete_book(pool: &PgPool, book_id: Uuid) -> Result<u64, sqlx::Erro
         .execute(pool)
         .await?;
 
-    if result.rows_affected() > 0 {
-        if let Some(b) = book_info {
-            if let Some(cover_url) = b.cover_url {
-                if cover_url.starts_with("/static/") {
-                    let local_path = cover_url.replace("/static/", "uploads/");
-                    let _ = std::fs::remove_file(local_path);
-                }
-            }
-        }
+    if result.rows_affected() > 0
+        && let Some(b) = book_info
+        && let Some(cover_url) = b.cover_url
+        && cover_url.starts_with("/static/")
+    {
+        let local_path = cover_url.replace("/static/", "uploads/");
+        let _ = std::fs::remove_file(local_path);
     }
 
     Ok(result.rows_affected())
@@ -423,23 +693,23 @@ pub async fn update_book(
         .bind(&payload.translators)
         .bind(&payload.illustrators)
         .bind(&payload.publisher)
-        .bind(&payload.publish_date)
-        .bind(&payload.original_publish_date)
+        .bind(payload.publish_date)
+        .bind(payload.original_publish_date)
         .bind(&payload.edition)
-        .bind(&payload.edition_number)
-        .bind(&payload.printing_number)
+        .bind(payload.edition_number)
+        .bind(payload.printing_number)
         .bind(&payload.original_edition)
-        .bind(&payload.is_first_edition)
+        .bind(payload.is_first_edition)
         .bind(&payload.collection_name)
-        .bind(&payload.volume_in_collection)
+        .bind(payload.volume_in_collection)
         .bind(&payload.series_name)
-        .bind(&payload.volume_in_series)
+        .bind(payload.volume_in_series)
         .bind(&payload.book_format)
-        .bind(&payload.page_count)
-        .bind(&payload.dimension_length)
-        .bind(&payload.dimension_width)
-        .bind(&payload.dimension_depth)
-        .bind(&payload.weight)
+        .bind(payload.page_count)
+        .bind(payload.dimension_length)
+        .bind(payload.dimension_width)
+        .bind(payload.dimension_depth)
+        .bind(payload.weight)
         .bind(&payload.language)
         .bind(&payload.original_language)
         .bind(&payload.subjects)
@@ -448,21 +718,21 @@ pub async fn update_book(
         .bind(&payload.description)
         .bind(&payload.table_of_contents)
         .bind(&payload.cover_url)
-        .bind(&payload.purchase_date)
-        .bind(&payload.purchase_price)
+        .bind(payload.purchase_date)
+        .bind(payload.purchase_price)
         .bind(&payload.store_or_vendor)
         .bind(&payload.acquisition_type)
         .bind(&payload.location_property)
         .bind(&payload.location_room)
         .bind(&payload.location_bookcase)
         .bind(&payload.location_shelf)
-        .bind(&payload.location_position)
+        .bind(payload.location_position)
         .bind(&payload.condition_state)
         .bind(&payload.public_notes)
-        .bind(&payload.is_loaned)
+        .bind(payload.is_loaned)
         .bind(&payload.loaned_to)
-        .bind(&payload.loan_date)
-        .bind(&payload.expected_return_date)
+        .bind(payload.loan_date)
+        .bind(payload.expected_return_date)
         .bind(book_id)
         .execute(&mut *tx)
         .await?;
@@ -486,12 +756,12 @@ pub async fn update_book(
     )
         .bind(user_id)
         .bind(book_id)
-        .bind(&payload.read_status.unwrap_or_else(|| "unread".to_string()))
-        .bind(&payload.rating)
+        .bind(payload.read_status.unwrap_or_else(|| "unread".to_string()))
+        .bind(payload.rating)
         .bind(&payload.personal_notes)
         .bind(&payload.reading_notes)
-        .bind(&payload.date_started)
-        .bind(&payload.date_finished)
+        .bind(payload.date_started)
+        .bind(payload.date_finished)
         .execute(&mut *tx)
         .await?;
 
@@ -513,11 +783,11 @@ pub async fn delete_books_batch(pool: &PgPool, book_ids: Vec<Uuid>) -> Result<u6
 
     if result.rows_affected() > 0 {
         for b in books_info {
-            if let Some(cover_url) = b.cover_url {
-                if cover_url.starts_with("/static/") {
-                    let local_path = cover_url.replace("/static/", "uploads/");
-                    let _ = std::fs::remove_file(local_path);
-                }
+            if let Some(cover_url) = b.cover_url
+                && cover_url.starts_with("/static/")
+            {
+                let local_path = cover_url.replace("/static/", "uploads/");
+                let _ = std::fs::remove_file(local_path);
             }
         }
     }
@@ -534,7 +804,7 @@ pub async fn fetch_all_for_export(
     let mut query: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT b.*, ubi.read_status, ubi.rating, ubi.personal_notes, ubi.reading_notes, ubi.date_started, ubi.date_finished \
          FROM books b \
-         LEFT JOIN user_book_interactions ubi ON b.id = ubi.book_id AND ubi.user_id = "
+         LEFT JOIN user_book_interactions ubi ON b.id = ubi.book_id AND ubi.user_id = ",
     );
     query.push_bind(user_id);
     query.push(" WHERE b.library_id IN (SELECT l.id FROM libraries l LEFT JOIN library_members lm ON l.id = lm.library_id WHERE l.owner_id = ");
@@ -583,7 +853,9 @@ pub async fn patch_book(
     macro_rules! bind_book_field {
         ($field:ident, $col:expr) => {
             if let Some(ref val) = payload.$field {
-                if has_book_fields { query.push(", "); }
+                if has_book_fields {
+                    query.push(", ");
+                }
                 query.push(concat!($col, " = ")).push_bind(val);
                 has_book_fields = true;
             }
@@ -611,7 +883,7 @@ pub async fn patch_book(
     bind_book_field!(volume_in_series, "volume_in_series");
     bind_book_field!(book_format, "book_format");
     bind_book_field!(page_count, "page_count");
-        bind_book_field!(dimension_length, "dimension_length");
+    bind_book_field!(dimension_length, "dimension_length");
     bind_book_field!(dimension_width, "dimension_width");
     bind_book_field!(dimension_depth, "dimension_depth");
     bind_book_field!(weight, "weight");
@@ -640,7 +912,9 @@ pub async fn patch_book(
     bind_book_field!(expected_return_date, "expected_return_date");
 
     if has_book_fields {
-        query.push(", updated_at = NOW() WHERE id = ").push_bind(book_id);
+        query
+            .push(", updated_at = NOW() WHERE id = ")
+            .push_bind(book_id);
         query.build().execute(&mut *tx).await?;
     }
 
@@ -650,7 +924,9 @@ pub async fn patch_book(
     macro_rules! bind_ubi_field {
         ($field:ident, $col:expr) => {
             if let Some(ref val) = payload.$field {
-                if has_ubi_fields { ubi_query.push(", "); }
+                if has_ubi_fields {
+                    ubi_query.push(", ");
+                }
                 ubi_query.push(concat!($col, " = ")).push_bind(val);
                 has_ubi_fields = true;
             }
@@ -686,12 +962,31 @@ pub async fn fetch_autocomplete_suggestions(
     let limit_val = limit.unwrap_or(10);
 
     let allowed_scalar_fields = [
-        "publisher", "collection_name", "series_name", "language",
-        "original_language", "book_format", "store_or_vendor", "acquisition_type",
-        "title", "subtitle", "original_title", "condition_state", "location_property",
-        "location_room", "location_bookcase", "location_shelf", "location_position"
+        "publisher",
+        "collection_name",
+        "series_name",
+        "language",
+        "original_language",
+        "book_format",
+        "store_or_vendor",
+        "acquisition_type",
+        "title",
+        "subtitle",
+        "original_title",
+        "condition_state",
+        "location_property",
+        "location_room",
+        "location_bookcase",
+        "location_shelf",
+        "location_position",
     ];
-    let allowed_array_fields = ["authors", "translators", "illustrators", "subjects", "genres"];
+    let allowed_array_fields = [
+        "authors",
+        "translators",
+        "illustrators",
+        "subjects",
+        "genres",
+    ];
 
     let mut query = QueryBuilder::new("");
 
@@ -717,9 +1012,9 @@ pub async fn fetch_autocomplete_suggestions(
         query.push(" ORDER BY c DESC LIMIT ");
         query.push_bind(limit_val);
         query.push(") sub ORDER BY field_val ASC");
-        
+
         let result: Vec<String> = query.build_query_scalar().fetch_all(pool).await?;
-        return Ok(result);
+        Ok(result)
     } else if allowed_array_fields.contains(&field) {
         query.push("SELECT unnest_val FROM (SELECT unnest_val, count(unnest_val) as c FROM (SELECT unnest(");
         query.push(field);
@@ -734,9 +1029,9 @@ pub async fn fetch_autocomplete_suggestions(
         query.push(") sub ORDER BY unnest_val ASC");
 
         let result: Vec<String> = query.build_query_scalar().fetch_all(pool).await?;
-        return Ok(result);
+        Ok(result)
     } else {
-        return Ok(vec![]);
+        Ok(vec![])
     }
 }
 
@@ -745,17 +1040,21 @@ pub async fn get_libraries(pool: &PgPool, user_id: Uuid) -> Result<Vec<Library>,
         "SELECT l.* FROM libraries l 
          LEFT JOIN library_members lm ON l.id = lm.library_id 
          WHERE l.owner_id = $1 OR lm.user_id = $1
-         GROUP BY l.id ORDER BY l.created_at ASC"
+         GROUP BY l.id ORDER BY l.created_at ASC",
     )
     .bind(user_id)
     .fetch_all(pool)
     .await
 }
 
-pub async fn create_library(pool: &PgPool, payload: CreateLibraryDto, user_id: Uuid) -> Result<Library, sqlx::Error> {
+pub async fn create_library(
+    pool: &PgPool,
+    payload: CreateLibraryDto,
+    user_id: Uuid,
+) -> Result<Library, sqlx::Error> {
     sqlx::query_as::<_, Library>(
         "INSERT INTO libraries (name, description, owner_id) 
-         VALUES ($1, $2, $3) RETURNING *"
+         VALUES ($1, $2, $3) RETURNING *",
     )
     .bind(payload.name)
     .bind(payload.description)
@@ -764,13 +1063,18 @@ pub async fn create_library(pool: &PgPool, payload: CreateLibraryDto, user_id: U
     .await
 }
 
-pub async fn update_library(pool: &PgPool, library_id: Uuid, payload: UpdateLibraryDto, user_id: Uuid) -> Result<Library, sqlx::Error> {
+pub async fn update_library(
+    pool: &PgPool,
+    library_id: Uuid,
+    payload: UpdateLibraryDto,
+    user_id: Uuid,
+) -> Result<Library, sqlx::Error> {
     sqlx::query_as::<_, Library>(
         "UPDATE libraries SET 
             name = COALESCE($1, name),
             description = COALESCE($2, description),
             updated_at = NOW()
-         WHERE id = $3 AND owner_id = $4 RETURNING *"
+         WHERE id = $3 AND owner_id = $4 RETURNING *",
     )
     .bind(payload.name)
     .bind(payload.description)
@@ -780,7 +1084,11 @@ pub async fn update_library(pool: &PgPool, library_id: Uuid, payload: UpdateLibr
     .await
 }
 
-pub async fn delete_library(pool: &PgPool, library_id: Uuid, user_id: Uuid) -> Result<u64, sqlx::Error> {
+pub async fn delete_library(
+    pool: &PgPool,
+    library_id: Uuid,
+    user_id: Uuid,
+) -> Result<u64, sqlx::Error> {
     let result = sqlx::query("DELETE FROM libraries WHERE id = $1 AND owner_id = $2")
         .bind(library_id)
         .bind(user_id)
@@ -789,8 +1097,18 @@ pub async fn delete_library(pool: &PgPool, library_id: Uuid, user_id: Uuid) -> R
     Ok(result.rows_affected())
 }
 
-pub async fn get_library_members(pool: &PgPool, library_id: Uuid, requester_id: Uuid) -> Result<Vec<LibraryMember>, sqlx::Error> {
-    let is_authorized = check_library_permission(pool, library_id, requester_id, vec!["owner", "editor", "viewer"]).await?;
+pub async fn get_library_members(
+    pool: &PgPool,
+    library_id: Uuid,
+    requester_id: Uuid,
+) -> Result<Vec<LibraryMember>, sqlx::Error> {
+    let is_authorized = check_library_permission(
+        pool,
+        library_id,
+        requester_id,
+        vec!["owner", "editor", "viewer"],
+    )
+    .await?;
     if !is_authorized {
         return Err(sqlx::Error::RowNotFound);
     }
@@ -799,21 +1117,36 @@ pub async fn get_library_members(pool: &PgPool, library_id: Uuid, requester_id: 
         "SELECT lm.library_id, lm.user_id, lm.role, lm.created_at, u.username 
          FROM library_members lm 
          JOIN users u ON lm.user_id = u.id 
-         WHERE lm.library_id = $1"
+         WHERE lm.library_id = $1",
     )
     .bind(library_id)
     .fetch_all(pool)
     .await
 }
 
-pub async fn add_library_member(pool: &PgPool, library_id: Uuid, payload: ShareLibraryDto, owner_id: Uuid) -> Result<LibraryMember, sqlx::Error> {
-    let is_owner: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM libraries WHERE id = $1 AND owner_id = $2)")
-        .bind(library_id).bind(owner_id).fetch_one(pool).await?;
-    if !is_owner { return Err(sqlx::Error::RowNotFound); }
+pub async fn add_library_member(
+    pool: &PgPool,
+    library_id: Uuid,
+    payload: ShareLibraryDto,
+    owner_id: Uuid,
+) -> Result<LibraryMember, sqlx::Error> {
+    let is_owner: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM libraries WHERE id = $1 AND owner_id = $2)",
+    )
+    .bind(library_id)
+    .bind(owner_id)
+    .fetch_one(pool)
+    .await?;
+    if !is_owner {
+        return Err(sqlx::Error::RowNotFound);
+    }
 
-    let target_user_id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE username = $1")
-        .bind(&payload.username).fetch_optional(pool).await?;
-    
+    let target_user_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM users WHERE username = $1")
+            .bind(&payload.username)
+            .fetch_optional(pool)
+            .await?;
+
     let target_user_id = match target_user_id {
         Some(id) => id,
         None => return Err(sqlx::Error::RowNotFound),
@@ -823,7 +1156,7 @@ pub async fn add_library_member(pool: &PgPool, library_id: Uuid, payload: ShareL
         "INSERT INTO library_members (library_id, user_id, role) 
          VALUES ($1, $2, $3) 
          ON CONFLICT (library_id, user_id) DO UPDATE SET role = EXCLUDED.role 
-         RETURNING library_id, user_id, role, created_at, $4 as username"
+         RETURNING library_id, user_id, role, created_at, $4 as username",
     )
     .bind(library_id)
     .bind(target_user_id)
@@ -833,10 +1166,22 @@ pub async fn add_library_member(pool: &PgPool, library_id: Uuid, payload: ShareL
     .await
 }
 
-pub async fn remove_library_member(pool: &PgPool, library_id: Uuid, target_user_id: Uuid, owner_id: Uuid) -> Result<u64, sqlx::Error> {
-    let is_owner: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM libraries WHERE id = $1 AND owner_id = $2)")
-        .bind(library_id).bind(owner_id).fetch_one(pool).await?;
-    if !is_owner { return Err(sqlx::Error::RowNotFound); }
+pub async fn remove_library_member(
+    pool: &PgPool,
+    library_id: Uuid,
+    target_user_id: Uuid,
+    owner_id: Uuid,
+) -> Result<u64, sqlx::Error> {
+    let is_owner: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM libraries WHERE id = $1 AND owner_id = $2)",
+    )
+    .bind(library_id)
+    .bind(owner_id)
+    .fetch_one(pool)
+    .await?;
+    if !is_owner {
+        return Err(sqlx::Error::RowNotFound);
+    }
 
     let result = sqlx::query("DELETE FROM library_members WHERE library_id = $1 AND user_id = $2")
         .bind(library_id)
@@ -846,12 +1191,17 @@ pub async fn remove_library_member(pool: &PgPool, library_id: Uuid, target_user_
     Ok(result.rows_affected())
 }
 
-pub async fn check_library_permission(pool: &PgPool, library_id: Uuid, user_id: Uuid, allowed_roles: Vec<&str>) -> Result<bool, sqlx::Error> {
+pub async fn check_library_permission(
+    pool: &PgPool,
+    library_id: Uuid,
+    user_id: Uuid,
+    allowed_roles: Vec<&str>,
+) -> Result<bool, sqlx::Error> {
     let owner_id: Option<Uuid> = sqlx::query_scalar("SELECT owner_id FROM libraries WHERE id = $1")
         .bind(library_id)
         .fetch_optional(pool)
         .await?;
-    
+
     if let Some(owner) = owner_id {
         if owner == user_id && allowed_roles.contains(&"owner") {
             return Ok(true);
@@ -860,17 +1210,19 @@ pub async fn check_library_permission(pool: &PgPool, library_id: Uuid, user_id: 
         return Ok(false);
     }
 
-    let role: Option<String> = sqlx::query_scalar("SELECT role FROM library_members WHERE library_id = $1 AND user_id = $2")
-        .bind(library_id)
-        .bind(user_id)
-        .fetch_optional(pool)
-        .await?;
+    let role: Option<String> = sqlx::query_scalar(
+        "SELECT role FROM library_members WHERE library_id = $1 AND user_id = $2",
+    )
+    .bind(library_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
 
-    if let Some(r) = role {
-        if allowed_roles.contains(&r.as_str()) {
-            return Ok(true);
-        }
+    if let Some(r) = role
+        && allowed_roles.contains(&r.as_str())
+    {
+        return Ok(true);
     }
-    
+
     Ok(false)
 }
