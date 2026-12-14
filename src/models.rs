@@ -223,15 +223,25 @@ pub struct BookFilterQuery {
     pub library_id: Option<Uuid>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BookMetadataResponse {
     pub isbn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isbn_13: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isbn_10: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_library_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oclc_number: Option<String>,
     pub title: Option<String>,
     pub authors: Option<Vec<String>>,
     pub publish_date: Option<String>,
     pub page_count: Option<i32>,
     pub cover_url: Option<String>,
     pub subtitle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_title: Option<String>,
     pub publishers: Option<Vec<String>>,
     pub physical_format: Option<String>,
     pub weight: Option<f32>,
@@ -240,6 +250,14 @@ pub struct BookMetadataResponse {
     pub dimension_depth: Option<f32>,
     pub subjects: Option<Vec<String>>,
     pub languages: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_candidates: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

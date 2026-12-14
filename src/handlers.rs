@@ -259,16 +259,29 @@ pub async fn update_book(
     }
 }
 
+#[derive(Deserialize, Default)]
+pub struct LookupQuery {
+    pub sources: Option<String>,
+    pub lang: Option<String>,
+}
+
 #[derive(Deserialize)]
 pub struct SearchQuery {
     pub q: String,
+    pub sources: Option<String>,
+    pub lang: Option<String>,
 }
 
 pub async fn lookup_metadata(
     _claims: Claims,
     Path(identifier): Path<String>,
+    Query(query): Query<LookupQuery>,
 ) -> Result<Json<BookMetadataResponse>, (StatusCode, String)> {
-    match integration::fetch_metadata(&identifier).await {
+    let options = integration::LookupOptions {
+        sources: query.sources,
+        lang: query.lang,
+    };
+    match integration::fetch_metadata(&identifier, &options).await {
         Ok(metadata) => Ok(Json(metadata)),
         Err(_) => Err((
             StatusCode::BAD_GATEWAY,
@@ -281,7 +294,11 @@ pub async fn search_metadata(
     _claims: Claims,
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<Vec<BookMetadataResponse>>, (StatusCode, String)> {
-    match integration::search_metadata_by_query(&query.q).await {
+    let options = integration::LookupOptions {
+        sources: query.sources,
+        lang: query.lang,
+    };
+    match integration::search_metadata_by_query(&query.q, &options).await {
         Ok(results) => Ok(Json(results)),
         Err(_) => Err((
             StatusCode::BAD_GATEWAY,
