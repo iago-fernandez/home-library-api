@@ -126,7 +126,9 @@ fn extract_numbers(raw: &str) -> Vec<f32> {
     let mut token = String::new();
 
     for ch in raw.chars() {
-        if ch.is_ascii_digit() || ((ch == '.' || ch == ',') && !token.is_empty() && !token.contains('.')) {
+        if ch.is_ascii_digit()
+            || ((ch == '.' || ch == ',') && !token.is_empty() && !token.contains('.'))
+        {
             token.push(if ch == ',' { '.' } else { ch });
         } else if !token.is_empty() {
             if let Ok(val) = token.trim_end_matches('.').parse::<f32>()
@@ -229,7 +231,10 @@ fn merge_string_lists(a: Option<Vec<String>>, b: Option<Vec<String>>) -> Option<
     }
 }
 
-pub fn merge_metadata(base: BookMetadataResponse, incoming: BookMetadataResponse) -> BookMetadataResponse {
+pub fn merge_metadata(
+    base: BookMetadataResponse,
+    incoming: BookMetadataResponse,
+) -> BookMetadataResponse {
     let base_cover = non_empty(base.cover_url);
     let incoming_cover = non_empty(incoming.cover_url);
 
@@ -242,9 +247,11 @@ pub fn merge_metadata(base: BookMetadataResponse, incoming: BookMetadataResponse
         incoming_covers.insert(0, c.clone());
     }
     let cover_candidates = merge_string_lists(Some(base_covers), Some(incoming_covers));
-    let cover_url = base_cover
-        .or(incoming_cover)
-        .or_else(|| cover_candidates.as_ref().and_then(|list| list.first().cloned()));
+    let cover_url = base_cover.or(incoming_cover).or_else(|| {
+        cover_candidates
+            .as_ref()
+            .and_then(|list| list.first().cloned())
+    });
 
     BookMetadataResponse {
         isbn: non_empty(base.isbn).or_else(|| non_empty(incoming.isbn)),
@@ -399,10 +406,7 @@ mod tests {
         assert_eq!(merged.cover_candidates.as_ref().map(|c| c.len()), Some(2));
         assert_eq!(
             merged.sources,
-            Some(vec![
-                "google_books".to_string(),
-                "open_library".to_string()
-            ])
+            Some(vec!["google_books".to_string(), "open_library".to_string()])
         );
     }
 }
