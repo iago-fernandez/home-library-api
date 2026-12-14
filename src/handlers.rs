@@ -361,6 +361,52 @@ pub struct UploadResponse {
     pub url: String,
 }
 
+#[derive(Deserialize)]
+pub struct ImportCoverRequest {
+    pub url: String,
+}
+
+async fn process_and_save_cover(data_vec: Vec<u8>) -> Result<UploadResponse, (StatusCode, String)> {
+    if data_vec.len() > integration::MAX_COVER_BYTES {
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, "Limit is 5MB".to_string()));
+    }
+
+    let webp_data = tokio::task::spawn_blocking(move || {
+        let img = image::load_from_memory(&data_vec).map_err(|_| "Invalid image")?;
+        let img = img.resize(600, 900, image::imageops::FilterType::Lanczos3);
+        let mut buffer = Cursor::new(Vec::new());
+        img.write_to(&mut buffer, image::ImageFormat::WebP)
+            .map_err(|_| "Failed encoding")?;
+        Ok::<Vec<u8>, &'static str>(buffer.into_inner())
+    })
+    .await
+    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Panic".to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let file_uuid = Uuid::new_v4().to_string();
+    let relative_dir = format!("uploads/{}/{}", &file_uuid[0..2], &file_uuid[2..4]);
+    tokio::fs::create_dir_all(&relative_dir)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let file_path = format!("{}/{}.webp", relative_dir, file_uuid);
+    let mut file = File::create(&file_path)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    file.write_all(&webp_data)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(UploadResponse {
+        url: format!(
+            "/static/{}/{}/{}.webp",
+            &file_uuid[0..2],
+            &file_uuid[2..4],
+            file_uuid
+        ),
+    })
+}
+
 pub async fn upload_cover(
     _claims: Claims,
     mut multipart: Multipart,
@@ -375,48 +421,35 @@ pub async fn upload_cover(
                 .bytes()
                 .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            if data.len() > 5 * 1024 * 1024 {
-                return Err((StatusCode::PAYLOAD_TOO_LARGE, "Limit is 5MB".to_string()));
-            }
-
-            let data_vec = data.to_vec();
-            let webp_data = tokio::task::spawn_blocking(move || {
-                let img = image::load_from_memory(&data_vec).map_err(|_| "Invalid image")?;
-                let img = img.resize(600, 900, image::imageops::FilterType::Lanczos3);
-                let mut buffer = Cursor::new(Vec::new());
-                img.write_to(&mut buffer, image::ImageFormat::WebP)
-                    .map_err(|_| "Failed encoding")?;
-                Ok::<Vec<u8>, &'static str>(buffer.into_inner())
-            })
-            .await
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Panic".to_string()))?
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-
-            let file_uuid = Uuid::new_v4().to_string();
-            let relative_dir = format!("uploads/{}/{}", &file_uuid[0..2], &file_uuid[2..4]);
-            tokio::fs::create_dir_all(&relative_dir)
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-            let file_path = format!("{}/{}.webp", relative_dir, file_uuid);
-            let mut file = File::create(&file_path)
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            file.write_all(&webp_data)
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-            return Ok(Json(UploadResponse {
-                url: format!(
-                    "/static/{}/{}/{}.webp",
-                    &file_uuid[0..2],
-                    &file_uuid[2..4],
-                    file_uuid
-                ),
-            }));
+            let saved = process_and_save_cover(data.to_vec()).await?;
+            return Ok(Json(saved));
         }
     }
     Err((StatusCode::BAD_REQUEST, "No cover field".to_string()))
+}
+
+pub async fn upload_cover_from_url(
+    _claims: Claims,
+    Json(payload): Json<ImportCoverRequest>,
+) -> Result<Json<UploadResponse>, (StatusCode, String)> {
+    let bytes = integration::download_remote_cover(&payload.url)
+        .await
+        .map_err(|err| match err {
+            integration::CoverDownloadError::InvalidUrl(msg) => {
+                (StatusCode::BAD_REQUEST, msg.to_string())
+            }
+            integration::CoverDownloadError::BlockedHost => (
+                StatusCode::BAD_REQUEST,
+                "Cover host is not allowed".to_string(),
+            ),
+            integration::CoverDownloadError::TooLarge => {
+                (StatusCode::PAYLOAD_TOO_LARGE, "Limit is 5MB".to_string())
+            }
+            integration::CoverDownloadError::UpstreamFailed(msg) => (StatusCode::BAD_GATEWAY, msg),
+        })?;
+
+    let saved = process_and_save_cover(bytes).await?;
+    Ok(Json(saved))
 }
 
 pub async fn export_csv(

@@ -6,11 +6,22 @@ use crate::models::BookMetadataResponse;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const CACHE_MAX_ENTRIES: usize = 512;
+pub const MAX_COVER_BYTES: usize = 5 * 1024 * 1024;
+const MAX_COVER_REDIRECTS: usize = 3;
+
+#[derive(Debug)]
+pub enum CoverDownloadError {
+    InvalidUrl(&'static str),
+    BlockedHost,
+    TooLarge,
+    UpstreamFailed(String),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum MetadataSource {
@@ -1651,6 +1662,177 @@ pub async fn search_metadata_by_query(
     Ok(deduped)
 }
 
+fn cover_http_client() -> reqwest::Client {
+    static COVER_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    COVER_CLIENT
+        .get_or_init(|| {
+            let user_agent = format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+            reqwest::Client::builder()
+                .user_agent(user_agent)
+                .timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("Failed to initialize cover HTTP client")
+        })
+        .clone()
+}
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    let is_benchmark = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+    let is_reserved = octets[0] >= 240;
+
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_cgnat
+        || is_benchmark
+        || is_reserved)
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(mapped);
+    }
+    let segments = ip.segments();
+    let is_unique_local = (segments[0] & 0xfe00) == 0xfc00;
+    let is_unicast_link_local = (segments[0] & 0xffc0) == 0xfe80;
+
+    !(ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_unique_local
+        || is_unicast_link_local)
+}
+
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+pub(crate) fn validate_remote_cover_url(raw: &str) -> Result<reqwest::Url, CoverDownloadError> {
+    let trimmed = raw.trim();
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|_| CoverDownloadError::InvalidUrl("Invalid cover URL"))?;
+    if url.scheme() != "https" {
+        return Err(CoverDownloadError::InvalidUrl(
+            "Only HTTPS cover URLs are supported",
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(CoverDownloadError::InvalidUrl(
+            "Credentials in cover URL are not allowed",
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or(CoverDownloadError::InvalidUrl("Missing host in cover URL"))?
+        .to_lowercase();
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return Err(CoverDownloadError::BlockedHost);
+    }
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && !is_public_ip(ip)
+    {
+        return Err(CoverDownloadError::BlockedHost);
+    }
+    Ok(url)
+}
+
+pub async fn download_remote_cover(raw_url: &str) -> Result<Vec<u8>, CoverDownloadError> {
+    let mut current_url = validate_remote_cover_url(raw_url)?;
+    let client = cover_http_client();
+
+    for hop in 0..=MAX_COVER_REDIRECTS {
+        let host = current_url
+            .host_str()
+            .ok_or(CoverDownloadError::InvalidUrl("Missing host in cover URL"))?;
+        let port = current_url.port_or_known_default().unwrap_or(443);
+
+        let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| CoverDownloadError::UpstreamFailed(e.to_string()))?
+            .collect();
+        if resolved.is_empty() || resolved.iter().any(|addr| !is_public_ip(addr.ip())) {
+            return Err(CoverDownloadError::BlockedHost);
+        }
+
+        let mut response = client
+            .get(current_url.clone())
+            .send()
+            .await
+            .map_err(|e| CoverDownloadError::UpstreamFailed(e.to_string()))?;
+
+        if response.status().is_redirection() {
+            if hop == MAX_COVER_REDIRECTS {
+                return Err(CoverDownloadError::UpstreamFailed(
+                    "Too many redirects".to_string(),
+                ));
+            }
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    CoverDownloadError::UpstreamFailed("Redirect missing Location header".into())
+                })?;
+            let next = current_url
+                .join(location)
+                .map_err(|_| CoverDownloadError::InvalidUrl("Invalid redirect URL"))?;
+            current_url = validate_remote_cover_url(next.as_str())?;
+            continue;
+        }
+
+        if !response.status().is_success() {
+            return Err(CoverDownloadError::UpstreamFailed(format!(
+                "Upstream returned status {}",
+                response.status()
+            )));
+        }
+
+        if let Some(len) = response.content_length()
+            && len as usize > MAX_COVER_BYTES
+        {
+            return Err(CoverDownloadError::TooLarge);
+        }
+
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| CoverDownloadError::UpstreamFailed(e.to_string()))?
+        {
+            if bytes.len() + chunk.len() > MAX_COVER_BYTES {
+                return Err(CoverDownloadError::TooLarge);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+
+        if bytes.is_empty() {
+            return Err(CoverDownloadError::UpstreamFailed(
+                "Empty cover response".to_string(),
+            ));
+        }
+
+        return Ok(bytes);
+    }
+
+    Err(CoverDownloadError::UpstreamFailed(
+        "Failed to download cover".to_string(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1811,5 +1993,32 @@ mod tests {
             url,
             "https://openlibrary.org/search.json?q=Cien%20a%C3%B1os%20%26%20m%C3%A1s&limit=6"
         );
+    }
+
+    #[test]
+    fn validates_public_ip_addresses() {
+        assert!(is_public_ip("1.1.1.1".parse().unwrap()));
+        assert!(is_public_ip("207.241.224.2".parse().unwrap()));
+        assert!(!is_public_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_public_ip("10.0.0.1".parse().unwrap()));
+        assert!(!is_public_ip("172.16.0.5".parse().unwrap()));
+        assert!(!is_public_ip("192.168.1.200".parse().unwrap()));
+        assert!(!is_public_ip("169.254.169.254".parse().unwrap()));
+        assert!(!is_public_ip("100.64.0.1".parse().unwrap()));
+        assert!(!is_public_ip("::1".parse().unwrap()));
+        assert!(!is_public_ip("fc00::1".parse().unwrap()));
+        assert!(!is_public_ip("fe80::1".parse().unwrap()));
+        assert!(!is_public_ip("::ffff:127.0.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn validates_remote_cover_urls() {
+        assert!(validate_remote_cover_url("https://covers.openlibrary.org/b/id/1-L.jpg").is_ok());
+        assert!(validate_remote_cover_url("http://covers.openlibrary.org/b/id/1-L.jpg").is_err());
+        assert!(validate_remote_cover_url("file:///etc/passwd").is_err());
+        assert!(validate_remote_cover_url("https://localhost/cover.jpg").is_err());
+        assert!(validate_remote_cover_url("https://raspberry.local/cover.jpg").is_err());
+        assert!(validate_remote_cover_url("https://192.168.1.200/cover.jpg").is_err());
+        assert!(validate_remote_cover_url("https://user:pass@example.com/a.jpg").is_err());
     }
 }
