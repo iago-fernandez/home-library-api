@@ -1,3 +1,7 @@
+use crate::metadata_utils::{
+    clean_identifier, expand_isbn_variants, is_issn, is_valid_isbn10, is_valid_isbn13,
+    merge_metadata, parse_dimensions_cm, parse_weight_grams,
+};
 use crate::models::BookMetadataResponse;
 use serde_json::Value;
 use std::env;
@@ -20,7 +24,7 @@ fn http_client() -> reqwest::Client {
 async fn fetch_google_books_metadata(
     identifier: &str,
 ) -> Result<Option<BookMetadataResponse>, reqwest::Error> {
-    let clean_id = identifier.replace("-", "").replace(" ", "").to_uppercase();
+    let clean_id = clean_identifier(identifier);
 
     // Google Books API uses ISBN and general search strings. OLID identifiers may yield suboptimal results.
     let query = if clean_id.starts_with("OL") || clean_id.starts_with("OCLC") {
@@ -57,13 +61,25 @@ async fn fetch_google_books_metadata(
             .get("pageCount")
             .and_then(|p| p.as_i64())
             .map(|p| p as i32);
-        // let description = vol_info.get("description").and_then(|d| d.as_str()).map(String::from);
+        let description = vol_info
+            .get("description")
+            .and_then(|d| d.as_str())
+            .map(String::from);
 
-        let cover_url = vol_info
-            .get("imageLinks")
-            .and_then(|imgs| imgs.get("thumbnail").or(imgs.get("smallThumbnail")))
-            .and_then(|url| url.as_str())
-            .map(|url| url.replace("http:", "https:")); // Enforce HTTPS protocol
+        let mut cover_candidates = Vec::new();
+        if let Some(imgs) = vol_info.get("imageLinks") {
+            for size_key in ["extraLarge", "large", "medium", "thumbnail", "smallThumbnail"] {
+                if let Some(url) = imgs.get(size_key).and_then(|u| u.as_str()) {
+                    cover_candidates.push(url.replace("http:", "https:"));
+                }
+            }
+        }
+        let cover_url = cover_candidates.first().cloned();
+        let cover_candidates = if cover_candidates.is_empty() {
+            None
+        } else {
+            Some(cover_candidates)
+        };
 
         let extract_array = |key: &str| -> Option<Vec<String>> {
             let mut list = Vec::new();
@@ -88,8 +104,29 @@ async fn fetch_google_books_metadata(
             .and_then(|l| l.as_str())
             .map(|l| vec![l.to_string()]);
 
+        let (mut isbn_13, mut isbn_10) = expand_isbn_variants(&clean_id);
+        if let Some(identifiers) = vol_info
+            .get("industryIdentifiers")
+            .and_then(|i| i.as_array())
+        {
+            for id_obj in identifiers {
+                if let (Some(id_type), Some(id_val)) = (
+                    id_obj.get("type").and_then(|t| t.as_str()),
+                    id_obj.get("identifier").and_then(|i| i.as_str()),
+                ) {
+                    if id_type == "ISBN_13" && isbn_13.is_none() {
+                        isbn_13 = Some(id_val.to_string());
+                    } else if id_type == "ISBN_10" && isbn_10.is_none() {
+                        isbn_10 = Some(id_val.to_string());
+                    }
+                }
+            }
+        }
+
         return Ok(Some(BookMetadataResponse {
             isbn: Some(identifier.to_string()),
+            isbn_13,
+            isbn_10,
             title,
             authors,
             publish_date,
@@ -97,13 +134,12 @@ async fn fetch_google_books_metadata(
             cover_url,
             subtitle,
             publishers,
-            physical_format: None,
-            weight: None,
-            dimension_length: None,
-            dimension_width: None,
-            dimension_depth: None,
             subjects,
             languages: language,
+            description,
+            cover_candidates,
+            sources: Some(vec!["google_books".to_string()]),
+            ..Default::default()
         }));
     }
 
@@ -113,15 +149,21 @@ async fn fetch_google_books_metadata(
 async fn fetch_openlibrary_metadata(
     identifier: &str,
 ) -> Result<BookMetadataResponse, reqwest::Error> {
-    let clean_id = identifier.replace("-", "").replace(" ", "").to_uppercase();
+    let clean_id = clean_identifier(identifier);
 
     let bibkey = if clean_id.starts_with("OL") {
         format!("OLID:{}", clean_id)
     } else if clean_id.starts_with("OCLC") {
         let numeric_oclc = clean_id.replace("OCLC", "");
         format!("OCLC:{}", numeric_oclc)
-    } else if clean_id.len() == 10 || clean_id.len() == 13 {
+    } else if is_valid_isbn10(&clean_id)
+        || is_valid_isbn13(&clean_id)
+        || clean_id.len() == 10
+        || clean_id.len() == 13
+    {
         format!("ISBN:{}", clean_id)
+    } else if is_issn(&clean_id) {
+        format!("ISSN:{}", clean_id)
     } else {
         format!("OCLC:{}", clean_id)
     };
@@ -139,20 +181,7 @@ async fn fetch_openlibrary_metadata(
         None => {
             return Ok(BookMetadataResponse {
                 isbn: Some(identifier.to_string()),
-                title: None,
-                authors: None,
-                publish_date: None,
-                page_count: None,
-                cover_url: None,
-                subtitle: None,
-                publishers: None,
-                physical_format: None,
-                weight: None,
-                dimension_length: None,
-                dimension_width: None,
-                dimension_depth: None,
-                subjects: None,
-                languages: None,
+                ..Default::default()
             });
         }
     };
@@ -178,11 +207,55 @@ async fn fetch_openlibrary_metadata(
         .and_then(|f| f.as_str())
         .map(String::from);
 
-    let cover_url = book_data
-        .get("cover")
-        .and_then(|c| c.get("large"))
-        .and_then(|url| url.as_str())
-        .map(String::from);
+    let mut cover_candidates = Vec::new();
+    if let Some(covers) = book_data.get("cover") {
+        for size_key in ["large", "medium", "small"] {
+            if let Some(url) = covers.get(size_key).and_then(|u| u.as_str()) {
+                cover_candidates.push(url.to_string());
+            }
+        }
+    }
+    let cover_url = cover_candidates.first().cloned();
+    let cover_candidates = if cover_candidates.is_empty() {
+        None
+    } else {
+        Some(cover_candidates)
+    };
+
+    let weight = book_data
+        .get("weight")
+        .and_then(|w| w.as_str())
+        .and_then(parse_weight_grams);
+    let (dimension_length, dimension_width, dimension_depth) = book_data
+        .get("dimensions")
+        .and_then(|d| d.as_str())
+        .and_then(parse_dimensions_cm)
+        .unwrap_or((None, None, None));
+
+    let (mut isbn_13, mut isbn_10) = expand_isbn_variants(&clean_id);
+    let extract_first_id = |key: &str| -> Option<String> {
+        book_data
+            .get("identifiers")
+            .and_then(|ids| ids.get(key))
+            .and_then(|arr| arr.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|v| v.as_str())
+            .map(String::from)
+    };
+    if isbn_13.is_none() {
+        isbn_13 = extract_first_id("isbn_13");
+    }
+    if isbn_10.is_none() {
+        isbn_10 = extract_first_id("isbn_10");
+    }
+    let open_library_id = extract_first_id("openlibrary").or_else(|| {
+        if clean_id.starts_with("OL") {
+            Some(clean_id.clone())
+        } else {
+            None
+        }
+    });
+    let oclc_number = extract_first_id("oclc");
 
     let extract_name_array = |key: &str| -> Option<Vec<String>> {
         let mut list = Vec::new();
@@ -217,6 +290,10 @@ async fn fetch_openlibrary_metadata(
 
     Ok(BookMetadataResponse {
         isbn: Some(identifier.to_string()),
+        isbn_13,
+        isbn_10,
+        open_library_id,
+        oclc_number,
         title,
         authors,
         publish_date,
@@ -225,12 +302,15 @@ async fn fetch_openlibrary_metadata(
         subtitle,
         publishers,
         physical_format,
-        weight: None, // We will map these correctly later if needed
-        dimension_length: None,
-        dimension_width: None,
-        dimension_depth: None,
+        weight,
+        dimension_length,
+        dimension_width,
+        dimension_depth,
         subjects,
         languages,
+        cover_candidates,
+        sources: Some(vec!["open_library".to_string()]),
+        ..Default::default()
     })
 }
 
@@ -242,15 +322,13 @@ pub async fn fetch_metadata(identifier: &str) -> Result<BookMetadataResponse, re
         if metadata.cover_url.is_some() {
             return Ok(metadata);
         }
-        // Preserve metadata and fetch cover from OpenLibrary API
         google_metadata = Some(metadata);
     }
 
     match fetch_openlibrary_metadata(identifier).await {
         Ok(ol_metadata) => {
-            if let Some(mut g_meta) = google_metadata {
-                g_meta.cover_url = ol_metadata.cover_url.or(g_meta.cover_url);
-                Ok(g_meta)
+            if let Some(g_meta) = google_metadata {
+                Ok(merge_metadata(g_meta, ol_metadata))
             } else {
                 Ok(ol_metadata)
             }
@@ -339,15 +417,8 @@ async fn search_google_books_metadata(
                     publish_date,
                     page_count,
                     cover_url,
-                    subtitle: None,
-                    publishers: None,
-                    physical_format: None,
-                    weight: None,
-                    dimension_length: None,
-                    dimension_width: None,
-                    dimension_depth: None,
-                    subjects: None,
-                    languages: None,
+                    sources: Some(vec!["google_books".to_string()]),
+                    ..Default::default()
                 });
             }
         }
@@ -412,15 +483,8 @@ async fn search_openlibrary_metadata(
                 publish_date,
                 page_count,
                 cover_url,
-                subtitle: None,
-                publishers: None,
-                physical_format: None,
-                weight: None,
-                dimension_length: None,
-                dimension_width: None,
-                dimension_depth: None,
-                subjects: None,
-                languages: None,
+                sources: Some(vec!["open_library".to_string()]),
+                ..Default::default()
             });
         }
     }

@@ -1,6 +1,7 @@
 mod auth;
 mod handlers;
 mod integration;
+mod metadata_utils;
 mod models;
 mod repository;
 
