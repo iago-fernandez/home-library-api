@@ -624,6 +624,60 @@ pub async fn create_book(
     Ok(book)
 }
 
+pub(crate) fn resolve_local_cover_path(
+    base_dir: &std::path::Path,
+    cover_url: &str,
+) -> Option<std::path::PathBuf> {
+    let rel = cover_url.strip_prefix("/static/")?;
+    if rel.is_empty() || rel.contains('\\') {
+        return None;
+    }
+
+    let mut path = base_dir.to_path_buf();
+    for component in std::path::Path::new(rel).components() {
+        match component {
+            std::path::Component::Normal(part) => path.push(part),
+            _ => return None,
+        }
+    }
+
+    Some(path)
+}
+
+fn remove_local_cover_file_in(base_dir: &std::path::Path, cover_url: &str) {
+    let Some(local_path) = resolve_local_cover_path(base_dir, cover_url) else {
+        return;
+    };
+    let _ = std::fs::remove_file(&local_path);
+
+    // Clean up empty sharded subdirectories without touching base_dir itself.
+    let mut current = local_path.parent();
+    while let Some(dir) = current {
+        if dir == base_dir {
+            break;
+        }
+        if std::fs::remove_dir(dir).is_err() {
+            break;
+        }
+        current = dir.parent();
+    }
+}
+
+async fn remove_local_cover_if_unreferenced(pool: &PgPool, cover_url: &str) {
+    if !cover_url.starts_with("/static/") {
+        return;
+    }
+    let still_used: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM books WHERE cover_url = $1)")
+            .bind(cover_url)
+            .fetch_one(pool)
+            .await
+            .unwrap_or(true);
+    if !still_used {
+        remove_local_cover_file_in(std::path::Path::new("uploads"), cover_url);
+    }
+}
+
 pub async fn delete_book(pool: &PgPool, book_id: Uuid) -> Result<u64, sqlx::Error> {
     let book_info = sqlx::query!("SELECT cover_url FROM books WHERE id = $1", book_id)
         .fetch_optional(pool)
@@ -637,10 +691,8 @@ pub async fn delete_book(pool: &PgPool, book_id: Uuid) -> Result<u64, sqlx::Erro
     if result.rows_affected() > 0
         && let Some(b) = book_info
         && let Some(cover_url) = b.cover_url
-        && cover_url.starts_with("/static/")
     {
-        let local_path = cover_url.replace("/static/", "uploads/");
-        let _ = std::fs::remove_file(local_path);
+        remove_local_cover_if_unreferenced(pool, &cover_url).await;
     }
 
     Ok(result.rows_affected())
@@ -653,6 +705,13 @@ pub async fn update_book(
     user_id: Uuid,
 ) -> Result<Option<Book>, sqlx::Error> {
     let mut tx = pool.begin().await?;
+
+    let previous_cover: Option<String> =
+        sqlx::query_scalar("SELECT cover_url FROM books WHERE id = $1")
+            .bind(book_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
 
     let library_id = match payload.library_id {
         Some(id) => id,
@@ -768,6 +827,12 @@ pub async fn update_book(
     let book = fetch_book_by_id(&mut tx, book_id, user_id).await?;
     tx.commit().await?;
 
+    if let Some(old_cover) = previous_cover
+        && payload.cover_url.as_deref() != Some(old_cover.as_str())
+    {
+        remove_local_cover_if_unreferenced(pool, &old_cover).await;
+    }
+
     Ok(Some(book))
 }
 
@@ -783,11 +848,8 @@ pub async fn delete_books_batch(pool: &PgPool, book_ids: Vec<Uuid>) -> Result<u6
 
     if result.rows_affected() > 0 {
         for b in books_info {
-            if let Some(cover_url) = b.cover_url
-                && cover_url.starts_with("/static/")
-            {
-                let local_path = cover_url.replace("/static/", "uploads/");
-                let _ = std::fs::remove_file(local_path);
+            if let Some(cover_url) = b.cover_url {
+                remove_local_cover_if_unreferenced(pool, &cover_url).await;
             }
         }
     }
@@ -846,6 +908,16 @@ pub async fn patch_book(
     if exists.is_none() {
         return Ok(None);
     }
+
+    let previous_cover: Option<String> = if payload.cover_url.is_some() {
+        sqlx::query_scalar("SELECT cover_url FROM books WHERE id = $1")
+            .bind(book_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten()
+    } else {
+        None
+    };
 
     let mut query = QueryBuilder::new("UPDATE books SET ");
     let mut has_book_fields = false;
@@ -948,6 +1020,12 @@ pub async fn patch_book(
 
     let book = fetch_book_by_id(&mut tx, book_id, user_id).await?;
     tx.commit().await?;
+
+    if let Some(old_cover) = previous_cover
+        && payload.cover_url.as_deref() != Some(old_cover.as_str())
+    {
+        remove_local_cover_if_unreferenced(pool, &old_cover).await;
+    }
 
     Ok(Some(book))
 }
@@ -1089,11 +1167,25 @@ pub async fn delete_library(
     library_id: Uuid,
     user_id: Uuid,
 ) -> Result<u64, sqlx::Error> {
+    let cover_urls: Vec<String> = sqlx::query_scalar(
+        "SELECT cover_url FROM books WHERE library_id = $1 AND cover_url LIKE '/static/%'",
+    )
+    .bind(library_id)
+    .fetch_all(pool)
+    .await?;
+
     let result = sqlx::query("DELETE FROM libraries WHERE id = $1 AND owner_id = $2")
         .bind(library_id)
         .bind(user_id)
         .execute(pool)
         .await?;
+
+    if result.rows_affected() > 0 {
+        for cover_url in cover_urls {
+            remove_local_cover_if_unreferenced(pool, &cover_url).await;
+        }
+    }
+
     Ok(result.rows_affected())
 }
 
@@ -1225,4 +1317,46 @@ pub async fn check_library_permission(
     }
 
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_local_cover_paths_and_blocks_traversal() {
+        let base = std::path::Path::new("uploads");
+        assert_eq!(
+            resolve_local_cover_path(base, "/static/ab/cd/test.webp"),
+            Some(base.join("ab/cd/test.webp"))
+        );
+        assert_eq!(
+            resolve_local_cover_path(base, "https://example.com/a.jpg"),
+            None
+        );
+        assert_eq!(
+            resolve_local_cover_path(base, "/static/../etc/passwd"),
+            None
+        );
+        assert_eq!(resolve_local_cover_path(base, "/static/ab\\cd.webp"), None);
+        assert_eq!(resolve_local_cover_path(base, "/static/"), None);
+    }
+
+    #[test]
+    fn removes_cover_file_and_empty_sharded_directories() {
+        let root = std::env::temp_dir().join(format!("home_library_test_{}", Uuid::new_v4()));
+        let nested = root.join("ab").join("cd");
+        std::fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("cover.webp");
+        std::fs::write(&file, b"webp").unwrap();
+
+        remove_local_cover_file_in(&root, "/static/ab/cd/cover.webp");
+
+        assert!(!file.exists());
+        assert!(!nested.exists());
+        assert!(!root.join("ab").exists());
+        assert!(root.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
