@@ -147,6 +147,10 @@ async fn main() {
         .route("/api/lookup/search", get(handlers::search_metadata))
         .route("/api/lookup/autocomplete", get(handlers::get_autocomplete))
         .route("/api/upload/cover", post(handlers::upload_cover))
+        .route(
+            "/api/upload/cover-from-url",
+            post(handlers::upload_cover_from_url),
+        )
         .route("/api/export/csv", post(handlers::export_csv))
         .route("/api/export/xml", post(handlers::export_xml))
         .route("/api/export/pdf", post(handlers::export_pdf))
