@@ -1,34 +1,40 @@
-FROM rust:bookworm AS builder
-
+FROM lukemathwalker/cargo-chef:latest-rust-1-bookworm AS chef
 WORKDIR /usr/src/app
 
+FROM chef AS planner
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir src && echo "fn main() {}" > src/main.rs
-RUN cargo build --release
-RUN rm -f target/release/deps/home_library_api*
+COPY src ./src
+RUN cargo chef prepare --recipe-path recipe.json
 
+FROM chef AS builder
+COPY --from=planner /usr/src/app/recipe.json recipe.json
+RUN cargo chef cook --release --recipe-path recipe.json
+
+COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY migrations ./migrations
 COPY fonts ./fonts
 COPY .sqlx ./.sqlx
 
 ENV SQLX_OFFLINE=true
-RUN cargo build --release
+RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
 
-RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
 
-RUN groupadd -r appgroup && useradd -r -g appgroup appuser
+RUN groupadd -r appgroup && useradd -r -g appgroup appuser && \
+    mkdir -p /app/uploads && chown -R appuser:appgroup /app
 
 WORKDIR /app
 
-COPY --from=builder /usr/src/app/target/release/home-library-api .
-COPY --from=builder /usr/src/app/fonts ./fonts
+COPY --from=builder --chown=appuser:appgroup /usr/src/app/target/release/home-library-api ./home-library-api
+COPY --from=builder --chown=appuser:appgroup /usr/src/app/fonts ./fonts
 
-RUN chown -R appuser:appgroup /app
 USER appuser
 
-EXPOSE 3000
+EXPOSE 3001
 
 CMD ["./home-library-api"]
