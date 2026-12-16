@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 axum = { version = "0.8.9", features = ["multipart"] }
 tokio = { version = "1.52.2", features = ["full"] }
-sqlx = { version = "0.8.6", features = ["runtime-tokio", "tls-native-tls", "postgres", "uuid", "chrono", "rust_decimal"] }
+sqlx = { version = "0.8.6", features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "uuid", "chrono", "rust_decimal"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 dotenvy = "0.15.7"
