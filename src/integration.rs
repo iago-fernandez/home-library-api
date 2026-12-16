@@ -1782,6 +1782,52 @@ fn merge_ordered_results(
     ordered.into_iter().reduce(merge_metadata)
 }
 
+fn parse_openlibrary_search_covers(raw: &Value) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    if let Some(docs) = raw.get("docs").and_then(|d| d.as_array()) {
+        for doc in docs {
+            if let Some(cover_i) = doc.get("cover_i").and_then(|c| c.as_i64())
+                && cover_i > 0
+                && seen_ids.insert(cover_i)
+            {
+                urls.push(format!(
+                    "https://covers.openlibrary.org/b/id/{cover_i}-L.jpg"
+                ));
+                if urls.len() >= 4 {
+                    break;
+                }
+            }
+        }
+    }
+
+    urls
+}
+
+async fn fetch_openlibrary_cover_fallback(title: &str, author: Option<&str>) -> Vec<String> {
+    let mut params = vec![("title", title)];
+    if let Some(a) = author
+        && !a.trim().is_empty()
+    {
+        params.push(("author", a));
+    }
+    params.push(("limit", "4"));
+    params.push(("fields", "cover_i"));
+
+    let url = build_query_url("https://openlibrary.org/search.json", &params);
+    let Ok(response) = http_client().get(&url).send().await else {
+        return Vec::new();
+    };
+    if !response.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(raw) = response.json::<Value>().await else {
+        return Vec::new();
+    };
+    parse_openlibrary_search_covers(&raw)
+}
+
 pub async fn fetch_metadata(
     identifier: &str,
     options: &LookupOptions,
@@ -1887,6 +1933,35 @@ pub async fn fetch_metadata(
     }
     if final_meta.isbn_10.is_none() {
         final_meta.isbn_10 = isbn_10;
+    }
+
+    if enabled.contains(&MetadataSource::OpenLibrary) && final_meta.cover_url.is_none() {
+        let mut candidate_titles = Vec::new();
+        if let Some(ref orig) = final_meta.original_title {
+            candidate_titles.push(orig.clone());
+        }
+        if let Some(ref title) = final_meta.title
+            && !candidate_titles
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(title))
+        {
+            candidate_titles.push(title.clone());
+        }
+
+        let first_author = final_meta
+            .authors
+            .as_ref()
+            .and_then(|list| list.first())
+            .map(String::as_str);
+
+        for candidate_title in &candidate_titles {
+            let covers = fetch_openlibrary_cover_fallback(candidate_title, first_author).await;
+            if !covers.is_empty() {
+                final_meta.cover_url = covers.first().cloned();
+                final_meta.cover_candidates = Some(covers);
+                break;
+            }
+        }
     }
 
     if let Some(ref mut covers) = final_meta.cover_candidates {
@@ -2592,5 +2667,32 @@ mod tests {
         let empty_xml =
             "<searchRetrieveResponse><numberOfRecords>0</numberOfRecords></searchRetrieveResponse>";
         assert!(parse_bne_marcxml("9788411003001", "9788411003001", empty_xml).is_none());
+    }
+
+    #[test]
+    fn parses_openlibrary_fallback_cover_urls() {
+        let payload = json!({
+            "docs": [
+                { "cover_i": -1 },
+                { "cover_i": 11559287 },
+                { "cover_i": 11559287 },
+                {},
+                { "cover_i": 13204444 },
+                { "cover_i": 8900233 },
+                { "cover_i": 15239906 },
+                { "cover_i": 10382955 }
+            ]
+        });
+
+        let urls = parse_openlibrary_search_covers(&payload);
+        assert_eq!(
+            urls,
+            vec![
+                "https://covers.openlibrary.org/b/id/11559287-L.jpg",
+                "https://covers.openlibrary.org/b/id/13204444-L.jpg",
+                "https://covers.openlibrary.org/b/id/8900233-L.jpg",
+                "https://covers.openlibrary.org/b/id/15239906-L.jpg"
+            ]
+        );
     }
 }

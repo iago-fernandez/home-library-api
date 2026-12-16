@@ -195,6 +195,26 @@ pub async fn update_profile(
     }
 }
 
+#[derive(Deserialize, Default)]
+pub struct UserSearchQuery {
+    pub q: Option<String>,
+    pub limit: Option<i64>,
+}
+
+pub async fn list_users(
+    claims: Claims,
+    State(pool): State<PgPool>,
+    Query(query): Query<UserSearchQuery>,
+) -> Result<Json<Vec<UserDto>>, (StatusCode, String)> {
+    match repository::search_users(&pool, claims.sub, query.q.as_deref(), query.limit).await {
+        Ok(users) => Ok(Json(users)),
+        Err(error) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Database error: {}", error),
+        )),
+    }
+}
+
 pub async fn get_all_books(
     claims: Claims,
     State(pool): State<PgPool>,
