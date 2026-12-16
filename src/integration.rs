@@ -26,6 +26,7 @@ pub enum CoverDownloadError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum MetadataSource {
     GoogleBooks,
+    Bne,
     OpenLibrary,
     OpenBd,
     Crossref,
@@ -35,6 +36,7 @@ impl MetadataSource {
     fn as_str(self) -> &'static str {
         match self {
             Self::GoogleBooks => "google_books",
+            Self::Bne => "bne",
             Self::OpenLibrary => "open_library",
             Self::OpenBd => "openbd",
             Self::Crossref => "crossref",
@@ -44,6 +46,7 @@ impl MetadataSource {
     fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_lowercase().as_str() {
             "google_books" | "google" => Some(Self::GoogleBooks),
+            "bne" => Some(Self::Bne),
             "open_library" | "openlibrary" => Some(Self::OpenLibrary),
             "openbd" => Some(Self::OpenBd),
             "crossref" => Some(Self::Crossref),
@@ -54,6 +57,7 @@ impl MetadataSource {
     fn all() -> HashSet<Self> {
         HashSet::from([
             Self::GoogleBooks,
+            Self::Bne,
             Self::OpenLibrary,
             Self::OpenBd,
             Self::Crossref,
@@ -1280,6 +1284,481 @@ async fn fetch_crossref_metadata(
     Ok(item.and_then(|entry| parse_crossref_work(identifier, &clean_id, entry)))
 }
 
+fn unescape_xml(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after_amp = &rest[amp_idx + 1..];
+        if let Some(semi_idx) = after_amp.find(';') {
+            let entity = &after_amp[..semi_idx];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after_amp[semi_idx + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+
+    out.push_str(rest);
+    out
+}
+
+fn clean_marc_text(raw: &str, strip_trailing_dot: bool) -> String {
+    let unescaped = unescape_xml(raw);
+    let mut text = unescaped.trim();
+    loop {
+        let next = text.trim_end_matches([':', '/', ';', ',', ' ']);
+        let next = if strip_trailing_dot && next.ends_with('.') {
+            let before_dot = &next[..next.len() - 1];
+            let last_token = before_dot.split_whitespace().next_back().unwrap_or("");
+            if last_token.chars().count() > 1 {
+                before_dot
+            } else {
+                next
+            }
+        } else {
+            next
+        };
+        if next.len() == text.len() {
+            break;
+        }
+        text = next.trim();
+    }
+    text.to_string()
+}
+
+fn normalize_marc_person_name(raw: &str) -> String {
+    let cleaned = clean_marc_text(raw, false);
+    let parts: Vec<&str> = cleaned.split(',').collect();
+    if parts.len() == 2 {
+        let surname = parts[0].trim();
+        let given = parts[1].trim();
+        if !surname.is_empty() && !given.is_empty() {
+            return format!("{given} {surname}");
+        }
+    }
+    cleaned
+}
+
+fn extract_attr(tag_open: &str, attr_name: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let pattern = format!("{attr_name}={quote}");
+        if let Some(start) = tag_open.find(&pattern) {
+            let val_start = start + pattern.len();
+            if let Some(end) = tag_open[val_start..].find(quote) {
+                return Some(tag_open[val_start..val_start + end].to_string());
+            }
+        }
+    }
+    None
+}
+
+fn find_closing_tag<'a>(xml: &'a str, names: &[&str]) -> Option<(&'a str, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for name in names {
+        let needle = format!("</{name}>");
+        if let Some(pos) = xml.find(&needle)
+            && best.is_none_or(|(b_pos, _)| pos < b_pos)
+        {
+            best = Some((pos, pos + needle.len()));
+        }
+    }
+    best.map(|(end_pos, next_pos)| (&xml[..end_pos], next_pos))
+}
+
+fn find_opening_tag<'a>(xml: &'a str, names: &[&str]) -> Option<(&'a str, usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for name in names {
+        for sep in [' ', '>'] {
+            let needle = format!("<{name}{sep}");
+            if let Some(pos) = xml.find(&needle)
+                && best.is_none_or(|(b_pos, _)| pos < b_pos)
+            {
+                best = Some((pos, pos + 1 + name.len()));
+            }
+        }
+    }
+    let (start_pos, after_name) = best?;
+    let rel_gt = xml[after_name..].find('>')?;
+    let tag_end = after_name + rel_gt + 1;
+    Some((&xml[start_pos..tag_end], start_pos, tag_end))
+}
+
+fn extract_marc_datafields(record_xml: &str) -> Vec<(String, Vec<(char, String)>)> {
+    let record_slice = if let Some((_, _, start)) =
+        find_opening_tag(record_xml, &["marc:record", "record"])
+    {
+        if let Some((inner, _)) = find_closing_tag(&record_xml[start..], &["marc:record", "record"])
+        {
+            inner
+        } else {
+            record_xml
+        }
+    } else {
+        record_xml
+    };
+
+    let mut fields = Vec::new();
+    let mut cursor = record_slice;
+
+    while let Some((open_tag, _, body_start)) =
+        find_opening_tag(cursor, &["marc:datafield", "datafield"])
+    {
+        let after_open = &cursor[body_start..];
+        let Some((body, end_offset)) =
+            find_closing_tag(after_open, &["marc:datafield", "datafield"])
+        else {
+            break;
+        };
+
+        if let Some(tag) = extract_attr(open_tag, "tag") {
+            let mut subfields = Vec::new();
+            let mut sf_cursor = body;
+            while let Some((sf_open, _, sf_start)) =
+                find_opening_tag(sf_cursor, &["marc:subfield", "subfield"])
+            {
+                let after_sf = &sf_cursor[sf_start..];
+                let Some((sf_body, sf_end)) =
+                    find_closing_tag(after_sf, &["marc:subfield", "subfield"])
+                else {
+                    break;
+                };
+                if let Some(code_char) =
+                    extract_attr(sf_open, "code").and_then(|c| c.chars().next())
+                {
+                    subfields.push((code_char, sf_body.to_string()));
+                }
+                sf_cursor = &after_sf[sf_end..];
+            }
+            fields.push((tag, subfields));
+        }
+
+        cursor = &after_open[end_offset..];
+    }
+
+    fields
+}
+
+fn extract_first_year(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 4 {
+        return None;
+    }
+    for i in 0..=bytes.len() - 4 {
+        let slice = &bytes[i..i + 4];
+        if slice.iter().all(|b| b.is_ascii_digit())
+            && (slice[0] == b'1' || slice[0] == b'2')
+            && let Ok(text) = std::str::from_utf8(slice)
+            && let Ok(year) = text.parse::<u16>()
+            && (1000..=2099).contains(&year)
+        {
+            return Some(text.to_string());
+        }
+    }
+    None
+}
+
+fn extract_first_positive_int(raw: &str) -> Option<i32> {
+    let mut digits = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if !digits.is_empty() {
+            break;
+        }
+    }
+    digits.parse::<i32>().ok().filter(|&n| n > 0 && n <= 50_000)
+}
+
+fn parse_bne_marcxml(identifier: &str, clean_id: &str, xml: &str) -> Option<BookMetadataResponse> {
+    if xml.contains("numberOfRecords>0<") {
+        return None;
+    }
+
+    let datafields = extract_marc_datafields(xml);
+    if datafields.is_empty() {
+        return None;
+    }
+
+    let mut title: Option<String> = None;
+    let mut subtitle: Option<String> = None;
+    let mut original_title: Option<String> = None;
+    let mut authors = Vec::new();
+    let mut translators = Vec::new();
+    let mut publishers = Vec::new();
+    let mut publish_date: Option<String> = None;
+    let mut page_count: Option<i32> = None;
+    let mut dimension_length: Option<f32> = None;
+    let mut dimension_width: Option<f32> = None;
+    let mut dimension_depth: Option<f32> = None;
+    let mut series_name: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut subjects = Vec::new();
+    let mut languages = Vec::new();
+    let mut original_language: Option<String> = None;
+
+    for (tag, subfields) in datafields {
+        let first_sf = |code: char| -> Option<&str> {
+            subfields
+                .iter()
+                .find(|(c, _)| *c == code)
+                .map(|(_, v)| v.as_str())
+        };
+
+        match tag.as_str() {
+            "041" => {
+                for (code, val) in &subfields {
+                    let cleaned = clean_marc_text(val, true);
+                    if cleaned.is_empty() {
+                        continue;
+                    }
+                    if *code == 'a' && !languages.contains(&cleaned) {
+                        languages.push(cleaned);
+                    } else if *code == 'h' && original_language.is_none() {
+                        original_language = Some(cleaned);
+                    }
+                }
+            }
+            "100" => {
+                if let Some(name) = first_sf('a') {
+                    let person = normalize_marc_person_name(name);
+                    if !person.is_empty() && !authors.contains(&person) {
+                        authors.push(person);
+                    }
+                }
+            }
+            "240" => {
+                if original_title.is_none()
+                    && let Some(orig) = first_sf('a')
+                {
+                    let cleaned = clean_marc_text(orig, true);
+                    if !cleaned.is_empty() {
+                        original_title = Some(cleaned);
+                    }
+                }
+            }
+            "245" => {
+                if title.is_none()
+                    && let Some(t) = first_sf('a')
+                {
+                    let cleaned = clean_marc_text(t, true);
+                    if !cleaned.is_empty() {
+                        title = Some(cleaned);
+                    }
+                }
+                if subtitle.is_none()
+                    && let Some(s) = first_sf('b')
+                {
+                    let cleaned = clean_marc_text(s, true);
+                    if !cleaned.is_empty() {
+                        subtitle = Some(cleaned);
+                    }
+                }
+            }
+            "260" | "264" => {
+                for (code, val) in &subfields {
+                    if *code == 'b' {
+                        let pub_name = clean_marc_text(val, true);
+                        if !pub_name.is_empty() && !publishers.contains(&pub_name) {
+                            publishers.push(pub_name);
+                        }
+                    } else if *code == 'c' && publish_date.is_none() {
+                        let cleaned = unescape_xml(val);
+                        publish_date = extract_first_year(&cleaned);
+                    }
+                }
+            }
+            "300" => {
+                if page_count.is_none()
+                    && let Some(extent) = first_sf('a')
+                {
+                    page_count = extract_first_positive_int(&unescape_xml(extent));
+                }
+                if dimension_length.is_none()
+                    && let Some(dim) = first_sf('c')
+                    && let Some((d0, d1, d2)) = parse_dimensions_cm(&unescape_xml(dim))
+                {
+                    dimension_length = d0;
+                    dimension_width = d1;
+                    dimension_depth = d2;
+                }
+            }
+            "490" | "830" => {
+                if series_name.is_none()
+                    && let Some(series) = first_sf('a')
+                {
+                    let cleaned = clean_marc_text(series, true);
+                    if !cleaned.is_empty() {
+                        series_name = Some(cleaned);
+                    }
+                }
+            }
+            "520" => {
+                if description.is_none()
+                    && let Some(summary) = first_sf('a')
+                {
+                    let cleaned = clean_marc_text(summary, false);
+                    if !cleaned.is_empty() {
+                        description = Some(cleaned);
+                    }
+                }
+            }
+            "650" | "655" => {
+                if let Some(subj) = first_sf('a') {
+                    let cleaned = clean_marc_text(subj, true);
+                    if !cleaned.is_empty() && !subjects.contains(&cleaned) {
+                        subjects.push(cleaned);
+                    }
+                }
+            }
+            "700" => {
+                if let Some(name) = first_sf('a') {
+                    let person = normalize_marc_person_name(name);
+                    if person.is_empty() {
+                        continue;
+                    }
+                    let role_code = first_sf('4').unwrap_or("").trim().to_lowercase();
+                    let role_text = first_sf('e').unwrap_or("").trim().to_lowercase();
+                    let is_translator = role_code == "trl"
+                        || role_text.contains("trad")
+                        || role_text.contains("transl");
+                    let is_author = role_code == "aut"
+                        || role_text.contains("autor")
+                        || role_text.contains("author");
+
+                    if is_translator {
+                        if !translators.contains(&person) {
+                            translators.push(person);
+                        }
+                    } else if is_author && !authors.contains(&person) {
+                        authors.push(person);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    title.as_ref()?;
+    let (isbn_13, isbn_10) = expand_isbn_variants(clean_id);
+
+    Some(BookMetadataResponse {
+        isbn: Some(identifier.to_string()),
+        isbn_13,
+        isbn_10,
+        title,
+        authors: if authors.is_empty() {
+            None
+        } else {
+            Some(authors)
+        },
+        translators: if translators.is_empty() {
+            None
+        } else {
+            Some(translators)
+        },
+        publish_date,
+        page_count,
+        subtitle,
+        original_title,
+        publishers: if publishers.is_empty() {
+            None
+        } else {
+            Some(publishers)
+        },
+        dimension_length,
+        dimension_width,
+        dimension_depth,
+        subjects: if subjects.is_empty() {
+            None
+        } else {
+            Some(subjects)
+        },
+        languages: if languages.is_empty() {
+            None
+        } else {
+            Some(languages)
+        },
+        original_language,
+        description,
+        series_name,
+        sources: Some(vec!["bne".to_string()]),
+        ..Default::default()
+    })
+}
+
+async fn fetch_bne_single(
+    query_isbn: &str,
+    identifier: &str,
+    clean_id: &str,
+) -> Result<Option<BookMetadataResponse>, reqwest::Error> {
+    let cql_query = format!("alma.isbn=\"{query_isbn}\"");
+    let url = build_query_url(
+        "https://catalogo.bne.es/view/sru/34BNE_INST",
+        &[
+            ("operation", "searchRetrieve"),
+            ("version", "1.2"),
+            ("query", cql_query.as_str()),
+            ("recordSchema", "marcxml"),
+            ("maximumRecords", "1"),
+        ],
+    );
+
+    let response = http_client().get(&url).send().await?;
+    if !response.status().is_success() {
+        return Ok(None);
+    }
+
+    let xml = response.text().await?;
+    Ok(parse_bne_marcxml(identifier, clean_id, &xml))
+}
+
+async fn fetch_bne_metadata(
+    identifier: &str,
+) -> Result<Option<BookMetadataResponse>, reqwest::Error> {
+    let clean_id = clean_identifier(identifier);
+    let (isbn13, isbn10) = expand_isbn_variants(&clean_id);
+    if isbn13.is_none() && isbn10.is_none() {
+        return Ok(None);
+    }
+
+    if let Some(meta) = fetch_bne_single(&clean_id, identifier, &clean_id).await? {
+        return Ok(Some(meta));
+    }
+
+    let alternate = if isbn13.as_deref() == Some(clean_id.as_str()) {
+        isbn10
+    } else {
+        isbn13
+    };
+    if let Some(alt) = alternate {
+        return fetch_bne_single(&alt, identifier, &clean_id).await;
+    }
+
+    Ok(None)
+}
+
 fn merge_ordered_results(
     results: Vec<BookMetadataResponse>,
     preferred_lang: Option<&str>,
@@ -1316,10 +1795,17 @@ pub async fn fetch_metadata(
         return Ok(cached);
     }
 
-    let (google_res, openlibrary_res, openbd_res, crossref_res) = tokio::join!(
+    let (google_res, bne_res, openlibrary_res, openbd_res, crossref_res) = tokio::join!(
         async {
             if enabled.contains(&MetadataSource::GoogleBooks) {
                 fetch_google_books_metadata(identifier).await
+            } else {
+                Ok(None)
+            }
+        },
+        async {
+            if enabled.contains(&MetadataSource::Bne) {
+                fetch_bne_metadata(identifier).await
             } else {
                 Ok(None)
             }
@@ -1351,7 +1837,13 @@ pub async fn fetch_metadata(
     let mut first_error: Option<reqwest::Error> = None;
     let mut any_provider_succeeded = false;
 
-    for res in [google_res, openlibrary_res, openbd_res, crossref_res] {
+    for res in [
+        google_res,
+        bne_res,
+        openlibrary_res,
+        openbd_res,
+        crossref_res,
+    ] {
         match res {
             Ok(Some(meta)) => {
                 any_provider_succeeded = true;
@@ -1840,12 +2332,13 @@ mod tests {
 
     #[test]
     fn parses_enabled_sources_with_fallback() {
-        assert_eq!(parse_enabled_sources(None).len(), 4);
-        assert_eq!(parse_enabled_sources(Some("")).len(), 4);
-        assert_eq!(parse_enabled_sources(Some("unknown_provider")).len(), 4);
+        assert_eq!(parse_enabled_sources(None).len(), 5);
+        assert_eq!(parse_enabled_sources(Some("")).len(), 5);
+        assert_eq!(parse_enabled_sources(Some("unknown_provider")).len(), 5);
 
-        let subset = parse_enabled_sources(Some("open_library, crossref "));
-        assert_eq!(subset.len(), 2);
+        let subset = parse_enabled_sources(Some("bne, open_library, crossref "));
+        assert_eq!(subset.len(), 3);
+        assert!(subset.contains(&MetadataSource::Bne));
         assert!(subset.contains(&MetadataSource::OpenLibrary));
         assert!(subset.contains(&MetadataSource::Crossref));
         assert!(!subset.contains(&MetadataSource::GoogleBooks));
@@ -2020,5 +2513,84 @@ mod tests {
         assert!(validate_remote_cover_url("https://raspberry.local/cover.jpg").is_err());
         assert!(validate_remote_cover_url("https://192.168.1.200/cover.jpg").is_err());
         assert!(validate_remote_cover_url("https://user:pass@example.com/a.jpg").is_err());
+    }
+
+    #[test]
+    fn parses_bne_marcxml_record() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<searchRetrieveResponse xmlns="http://www.loc.gov/zing/srw/">
+  <numberOfRecords>1</numberOfRecords>
+  <records><record><recordData>
+    <record xmlns="http://www.loc.gov/MARC21/slim">
+      <datafield tag="041" ind1="1" ind2=" ">
+        <subfield code="a">spa</subfield>
+        <subfield code="h">eng</subfield>
+      </datafield>
+      <datafield tag="100" ind1="1" ind2=" ">
+        <subfield code="a">Marshall, Tim</subfield>
+        <subfield code="d">1959-</subfield>
+      </datafield>
+      <datafield tag="240" ind1="1" ind2="4">
+        <subfield code="a">The power of geography</subfield>
+      </datafield>
+      <datafield tag="245" ind1="1" ind2="3">
+        <subfield code="a">El poder de la geografía :</subfield>
+        <subfield code="b">diez mapas &amp; claves;</subfield>
+      </datafield>
+      <datafield tag="264" ind1=" " ind2="1">
+        <subfield code="a">Barcelona</subfield>
+        <subfield code="b">Península,</subfield>
+        <subfield code="c">[2024]</subfield>
+      </datafield>
+      <datafield tag="300" ind1=" " ind2=" ">
+        <subfield code="a">474 páginas</subfield>
+        <subfield code="c">22 cm</subfield>
+      </datafield>
+      <datafield tag="490" ind1="0" ind2=" ">
+        <subfield code="a">Historia y geopolítica</subfield>
+      </datafield>
+      <datafield tag="650" ind1=" " ind2="7">
+        <subfield code="a">Geografía política</subfield>
+      </datafield>
+      <datafield tag="700" ind1="1" ind2=" ">
+        <subfield code="a">Aracil, Miguel G.</subfield>
+        <subfield code="e">traductor</subfield>
+        <subfield code="4">trl</subfield>
+      </datafield>
+    </record>
+  </recordData></record></records>
+</searchRetrieveResponse>"#;
+
+        let parsed = parse_bne_marcxml("9788411003001", "9788411003001", xml).unwrap();
+        assert_eq!(parsed.title.as_deref(), Some("El poder de la geografía"));
+        assert_eq!(parsed.subtitle.as_deref(), Some("diez mapas & claves"));
+        assert_eq!(
+            parsed.original_title.as_deref(),
+            Some("The power of geography")
+        );
+        assert_eq!(parsed.authors, Some(vec!["Tim Marshall".to_string()]));
+        assert_eq!(
+            parsed.translators,
+            Some(vec!["Miguel G. Aracil".to_string()])
+        );
+        assert_eq!(parsed.publishers, Some(vec!["Península".to_string()]));
+        assert_eq!(parsed.publish_date.as_deref(), Some("2024"));
+        assert_eq!(parsed.page_count, Some(474));
+        assert_eq!(parsed.dimension_length, Some(22.0));
+        assert_eq!(
+            parsed.series_name.as_deref(),
+            Some("Historia y geopolítica")
+        );
+        assert_eq!(
+            parsed.subjects,
+            Some(vec!["Geografía política".to_string()])
+        );
+        assert_eq!(parsed.languages, Some(vec!["spa".to_string()]));
+        assert_eq!(parsed.original_language.as_deref(), Some("eng"));
+        assert_eq!(parsed.sources, Some(vec!["bne".to_string()]));
+
+        let empty_xml =
+            "<searchRetrieveResponse><numberOfRecords>0</numberOfRecords></searchRetrieveResponse>";
+        assert!(parse_bne_marcxml("9788411003001", "9788411003001", empty_xml).is_none());
     }
 }
