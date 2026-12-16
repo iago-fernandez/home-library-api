@@ -236,6 +236,8 @@ pub struct BookMetadataResponse {
     pub oclc_number: Option<String>,
     pub title: Option<String>,
     pub authors: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translators: Option<Vec<String>>,
     pub publish_date: Option<String>,
     pub page_count: Option<i32>,
     pub cover_url: Option<String>,
@@ -250,6 +252,8 @@ pub struct BookMetadataResponse {
     pub dimension_depth: Option<f32>,
     pub subjects: Option<Vec<String>>,
     pub languages: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_language: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

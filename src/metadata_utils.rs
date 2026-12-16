@@ -262,6 +262,7 @@ pub fn merge_metadata(
         oclc_number: non_empty(base.oclc_number).or_else(|| non_empty(incoming.oclc_number)),
         title: non_empty(base.title).or_else(|| non_empty(incoming.title)),
         authors: merge_string_lists(base.authors, incoming.authors),
+        translators: merge_string_lists(base.translators, incoming.translators),
         publish_date: non_empty(base.publish_date).or_else(|| non_empty(incoming.publish_date)),
         page_count: base.page_count.or(incoming.page_count),
         cover_url,
@@ -277,6 +278,8 @@ pub fn merge_metadata(
         dimension_depth: base.dimension_depth.or(incoming.dimension_depth),
         subjects: merge_string_lists(base.subjects, incoming.subjects),
         languages: merge_string_lists(base.languages, incoming.languages),
+        original_language: non_empty(base.original_language)
+            .or_else(|| non_empty(incoming.original_language)),
         description: non_empty(base.description).or_else(|| non_empty(incoming.description)),
         series_name: non_empty(base.series_name).or_else(|| non_empty(incoming.series_name)),
         cover_candidates,

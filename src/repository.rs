@@ -1,6 +1,6 @@
 use crate::models::{
     Book, BookFilterQuery, CreateBookDto, CreateLibraryDto, Library, LibraryMember, PaginatedBooks,
-    QueryAST, ShareLibraryDto, UpdateBookPartialDto, UpdateLibraryDto,
+    QueryAST, ShareLibraryDto, UpdateBookPartialDto, UpdateLibraryDto, UserDto,
 };
 use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
 use uuid::Uuid;
@@ -1317,6 +1317,35 @@ pub async fn check_library_permission(
     }
 
     Ok(false)
+}
+
+pub async fn search_users(
+    pool: &PgPool,
+    requester_id: Uuid,
+    query: Option<&str>,
+    limit: Option<i64>,
+) -> Result<Vec<UserDto>, sqlx::Error> {
+    let limit_val = limit.unwrap_or(25).clamp(1, 50);
+    let trimmed = query.map(str::trim).unwrap_or("");
+
+    if trimmed.is_empty() {
+        sqlx::query_as::<_, UserDto>(
+            "SELECT id, username FROM users WHERE id <> $1 ORDER BY username ASC LIMIT $2",
+        )
+        .bind(requester_id)
+        .bind(limit_val)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_as::<_, UserDto>(
+            "SELECT id, username FROM users WHERE id <> $1 AND username ILIKE $2 ORDER BY username ASC LIMIT $3",
+        )
+        .bind(requester_id)
+        .bind(format!("%{trimmed}%"))
+        .bind(limit_val)
+        .fetch_all(pool)
+        .await
+    }
 }
 
 #[cfg(test)]
