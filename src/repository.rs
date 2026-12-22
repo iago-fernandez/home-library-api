@@ -1,9 +1,130 @@
+use crate::metadata_utils::clean_identifier;
 use crate::models::{
-    Book, BookFilterQuery, CreateBookDto, CreateLibraryDto, Library, LibraryMember, PaginatedBooks,
-    QueryAST, ShareLibraryDto, UpdateBookPartialDto, UpdateLibraryDto, UserDto,
+    Book, BookFilterQuery, CreateBookDto, CreateLibraryDto, DuplicateBookSummary, DuplicateGroup,
+    Library, LibraryMember, PaginatedBooks, QueryAST, ShareLibraryDto, TransferLibraryDto,
+    UpdateBookPartialDto, UpdateLibraryDto, UserDto,
 };
 use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
+use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
+
+#[derive(Debug)]
+pub enum LibraryMutationError {
+    BadRequest(String),
+    NotFound,
+    Conflict(String),
+    Database(sqlx::Error),
+}
+
+#[derive(Debug)]
+pub enum ShareLibraryError {
+    BadRequest(String),
+    Forbidden,
+    NotFound(String),
+    Database(sqlx::Error),
+}
+
+#[derive(Debug)]
+pub enum TransferLibraryError {
+    BadRequest(String),
+    Unauthorized,
+    Forbidden,
+    NotFound(String),
+    Conflict(String),
+    Database(sqlx::Error),
+}
+
+#[derive(Debug)]
+pub enum BookMutationError {
+    BadRequest(String),
+    Forbidden(String),
+    NotFound(String),
+    Database(sqlx::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LibraryRole {
+    Owner,
+    Editor,
+    Viewer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LibraryAccess {
+    NotFound,
+    Denied,
+    Role(LibraryRole),
+}
+
+fn parse_library_role(role: &str) -> Option<LibraryRole> {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "owner" => Some(LibraryRole::Owner),
+        "editor" => Some(LibraryRole::Editor),
+        "viewer" => Some(LibraryRole::Viewer),
+        _ => None,
+    }
+}
+
+fn can_write_books(role: Option<LibraryRole>) -> bool {
+    matches!(role, Some(LibraryRole::Owner | LibraryRole::Editor))
+}
+
+fn authorize_patch_book(
+    current_role: Option<LibraryRole>,
+    target_role: Option<LibraryRole>,
+    has_book_fields: bool,
+    moves_library: bool,
+) -> Result<(), &'static str> {
+    if current_role.is_none() {
+        return Err("You do not have access to this library");
+    }
+    if has_book_fields && !can_write_books(current_role) {
+        return Err("Only library owners and editors can modify book details");
+    }
+    if moves_library && !can_write_books(target_role) {
+        return Err("Only library owners and editors can move books into the target library");
+    }
+    Ok(())
+}
+
+async fn get_library_access<'e, E>(
+    executor: E,
+    library_id: Uuid,
+    user_id: Uuid,
+) -> Result<LibraryAccess, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
+    let row: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT
+            CASE
+                WHEN l.owner_id = $2 THEN 'owner'
+                ELSE lm.role
+            END::TEXT
+         FROM libraries l
+         LEFT JOIN library_members lm ON lm.library_id = l.id AND lm.user_id = $2
+         WHERE l.id = $1",
+    )
+    .bind(library_id)
+    .bind(user_id)
+    .fetch_optional(executor)
+    .await?;
+
+    Ok(match row {
+        None => LibraryAccess::NotFound,
+        Some(None) => LibraryAccess::Denied,
+        Some(Some(role)) => parse_library_role(&role)
+            .map(LibraryAccess::Role)
+            .unwrap_or(LibraryAccess::Denied),
+    })
+}
+
+fn is_unique_violation(error: &sqlx::Error) -> bool {
+    matches!(
+        error,
+        sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some("23505")
+    )
+}
 
 pub async fn fetch_books(
     pool: &PgPool,
@@ -510,20 +631,37 @@ pub async fn create_book(
     pool: &PgPool,
     payload: CreateBookDto,
     user_id: Uuid,
-) -> Result<Book, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+) -> Result<Book, BookMutationError> {
+    let mut tx = pool.begin().await.map_err(BookMutationError::Database)?;
 
     let library_id = match payload.library_id {
         Some(id) => id,
-        None => {
-            sqlx::query_scalar(
-                "SELECT id FROM libraries WHERE owner_id = $1 ORDER BY created_at ASC LIMIT 1",
-            )
-            .bind(user_id)
-            .fetch_one(&mut *tx)
-            .await?
-        }
+        None => sqlx::query_scalar(
+            "SELECT id FROM libraries WHERE owner_id = $1 ORDER BY created_at ASC LIMIT 1",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(BookMutationError::Database)?
+        .ok_or_else(|| {
+            BookMutationError::BadRequest("No library available for this user".to_string())
+        })?,
     };
+
+    match get_library_access(&mut *tx, library_id, user_id)
+        .await
+        .map_err(BookMutationError::Database)?
+    {
+        LibraryAccess::NotFound => {
+            return Err(BookMutationError::NotFound("Library not found".to_string()));
+        }
+        LibraryAccess::Denied | LibraryAccess::Role(LibraryRole::Viewer) => {
+            return Err(BookMutationError::Forbidden(
+                "Only library owners and editors can add books to this library".to_string(),
+            ));
+        }
+        LibraryAccess::Role(LibraryRole::Owner | LibraryRole::Editor) => {}
+    }
 
     let book_id: Uuid = sqlx::query_scalar(
         r#"
@@ -598,7 +736,8 @@ pub async fn create_book(
         .bind(payload.loan_date)
         .bind(payload.expected_return_date)
         .fetch_one(&mut *tx)
-        .await?;
+        .await
+        .map_err(BookMutationError::Database)?;
 
     sqlx::query(
         r#"
@@ -616,10 +755,13 @@ pub async fn create_book(
         .bind(payload.date_started)
         .bind(payload.date_finished)
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(BookMutationError::Database)?;
 
-    let book = fetch_book_by_id(&mut tx, book_id, user_id).await?;
-    tx.commit().await?;
+    let book = fetch_book_by_id(&mut tx, book_id, user_id)
+        .await
+        .map_err(BookMutationError::Database)?;
+    tx.commit().await.map_err(BookMutationError::Database)?;
 
     Ok(book)
 }
@@ -678,19 +820,46 @@ async fn remove_local_cover_if_unreferenced(pool: &PgPool, cover_url: &str) {
     }
 }
 
-pub async fn delete_book(pool: &PgPool, book_id: Uuid) -> Result<u64, sqlx::Error> {
-    let book_info = sqlx::query!("SELECT cover_url FROM books WHERE id = $1", book_id)
-        .fetch_optional(pool)
-        .await?;
+pub async fn delete_book(
+    pool: &PgPool,
+    book_id: Uuid,
+    user_id: Uuid,
+) -> Result<u64, BookMutationError> {
+    let mut tx = pool.begin().await.map_err(BookMutationError::Database)?;
+
+    let book_info: Option<(Uuid, Option<String>)> =
+        sqlx::query_as("SELECT library_id, cover_url FROM books WHERE id = $1")
+            .bind(book_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(BookMutationError::Database)?;
+
+    let Some((library_id, cover_url)) = book_info else {
+        return Err(BookMutationError::NotFound("Book not found".to_string()));
+    };
+
+    match get_library_access(&mut *tx, library_id, user_id)
+        .await
+        .map_err(BookMutationError::Database)?
+    {
+        LibraryAccess::Role(LibraryRole::Owner | LibraryRole::Editor) => {}
+        _ => {
+            return Err(BookMutationError::Forbidden(
+                "Only library owners and editors can delete books".to_string(),
+            ));
+        }
+    }
 
     let result = sqlx::query("DELETE FROM books WHERE id = $1")
         .bind(book_id)
-        .execute(pool)
-        .await?;
+        .execute(&mut *tx)
+        .await
+        .map_err(BookMutationError::Database)?;
+
+    tx.commit().await.map_err(BookMutationError::Database)?;
 
     if result.rows_affected() > 0
-        && let Some(b) = book_info
-        && let Some(cover_url) = b.cover_url
+        && let Some(cover_url) = cover_url
     {
         remove_local_cover_if_unreferenced(pool, &cover_url).await;
     }
@@ -703,25 +872,52 @@ pub async fn update_book(
     book_id: Uuid,
     payload: CreateBookDto,
     user_id: Uuid,
-) -> Result<Option<Book>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+) -> Result<Book, BookMutationError> {
+    let mut tx = pool.begin().await.map_err(BookMutationError::Database)?;
 
-    let previous_cover: Option<String> =
-        sqlx::query_scalar("SELECT cover_url FROM books WHERE id = $1")
+    let existing: Option<(Uuid, Option<String>)> =
+        sqlx::query_as("SELECT library_id, cover_url FROM books WHERE id = $1")
             .bind(book_id)
             .fetch_optional(&mut *tx)
-            .await?
-            .flatten();
+            .await
+            .map_err(BookMutationError::Database)?;
 
-    let library_id = match payload.library_id {
-        Some(id) => id,
-        None => {
-            sqlx::query_scalar("SELECT library_id FROM books WHERE id = $1")
-                .bind(book_id)
-                .fetch_one(&mut *tx)
-                .await?
-        }
+    let Some((current_library_id, previous_cover)) = existing else {
+        return Err(BookMutationError::NotFound("Book not found".to_string()));
     };
+
+    match get_library_access(&mut *tx, current_library_id, user_id)
+        .await
+        .map_err(BookMutationError::Database)?
+    {
+        LibraryAccess::Role(LibraryRole::Owner | LibraryRole::Editor) => {}
+        _ => {
+            return Err(BookMutationError::Forbidden(
+                "Only library owners and editors can modify book details".to_string(),
+            ));
+        }
+    }
+
+    let target_library_id = payload.library_id.unwrap_or(current_library_id);
+    if target_library_id != current_library_id {
+        match get_library_access(&mut *tx, target_library_id, user_id)
+            .await
+            .map_err(BookMutationError::Database)?
+        {
+            LibraryAccess::NotFound => {
+                return Err(BookMutationError::NotFound(
+                    "Target library not found".to_string(),
+                ));
+            }
+            LibraryAccess::Denied | LibraryAccess::Role(LibraryRole::Viewer) => {
+                return Err(BookMutationError::Forbidden(
+                    "Only library owners and editors can move books into the target library"
+                        .to_string(),
+                ));
+            }
+            LibraryAccess::Role(LibraryRole::Owner | LibraryRole::Editor) => {}
+        }
+    }
 
     let update_result = sqlx::query(
         r#"
@@ -740,7 +936,7 @@ pub async fn update_book(
         WHERE id = $53
         "#
     )
-        .bind(library_id)
+        .bind(target_library_id)
         .bind(&payload.isbn_13)
         .bind(&payload.isbn_10)
         .bind(&payload.open_library_id)
@@ -794,10 +990,11 @@ pub async fn update_book(
         .bind(payload.expected_return_date)
         .bind(book_id)
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(BookMutationError::Database)?;
 
     if update_result.rows_affected() == 0 {
-        return Ok(None);
+        return Err(BookMutationError::NotFound("Book not found".to_string()));
     }
 
     sqlx::query(
@@ -822,10 +1019,13 @@ pub async fn update_book(
         .bind(payload.date_started)
         .bind(payload.date_finished)
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(BookMutationError::Database)?;
 
-    let book = fetch_book_by_id(&mut tx, book_id, user_id).await?;
-    tx.commit().await?;
+    let book = fetch_book_by_id(&mut tx, book_id, user_id)
+        .await
+        .map_err(BookMutationError::Database)?;
+    tx.commit().await.map_err(BookMutationError::Database)?;
 
     if let Some(old_cover) = previous_cover
         && payload.cover_url.as_deref() != Some(old_cover.as_str())
@@ -833,22 +1033,58 @@ pub async fn update_book(
         remove_local_cover_if_unreferenced(pool, &old_cover).await;
     }
 
-    Ok(Some(book))
+    Ok(book)
 }
 
-pub async fn delete_books_batch(pool: &PgPool, book_ids: Vec<Uuid>) -> Result<u64, sqlx::Error> {
-    let books_info = sqlx::query!("SELECT cover_url FROM books WHERE id = ANY($1)", &book_ids)
-        .fetch_all(pool)
-        .await?;
+pub async fn delete_books_batch(
+    pool: &PgPool,
+    book_ids: Vec<Uuid>,
+    user_id: Uuid,
+) -> Result<u64, BookMutationError> {
+    if book_ids.is_empty() {
+        return Ok(0);
+    }
 
+    let mut tx = pool.begin().await.map_err(BookMutationError::Database)?;
+
+    let rows: Vec<(Uuid, Uuid, Option<String>)> =
+        sqlx::query_as("SELECT id, library_id, cover_url FROM books WHERE id = ANY($1)")
+            .bind(&book_ids)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(BookMutationError::Database)?;
+
+    if rows.is_empty() {
+        return Err(BookMutationError::NotFound("No books found".to_string()));
+    }
+
+    let distinct_libraries: HashSet<Uuid> = rows.iter().map(|(_, lib_id, _)| *lib_id).collect();
+    for lib_id in distinct_libraries {
+        match get_library_access(&mut *tx, lib_id, user_id)
+            .await
+            .map_err(BookMutationError::Database)?
+        {
+            LibraryAccess::Role(LibraryRole::Owner | LibraryRole::Editor) => {}
+            _ => {
+                return Err(BookMutationError::Forbidden(
+                    "Only library owners and editors can delete these books".to_string(),
+                ));
+            }
+        }
+    }
+
+    let matched_ids: Vec<Uuid> = rows.iter().map(|(id, _, _)| *id).collect();
     let result = sqlx::query("DELETE FROM books WHERE id = ANY($1)")
-        .bind(&book_ids)
-        .execute(pool)
-        .await?;
+        .bind(&matched_ids)
+        .execute(&mut *tx)
+        .await
+        .map_err(BookMutationError::Database)?;
+
+    tx.commit().await.map_err(BookMutationError::Database)?;
 
     if result.rows_affected() > 0 {
-        for b in books_info {
-            if let Some(cover_url) = b.cover_url {
+        for (_, _, cover_url) in rows {
+            if let Some(cover_url) = cover_url {
                 remove_local_cover_if_unreferenced(pool, &cover_url).await;
             }
         }
@@ -897,27 +1133,23 @@ pub async fn patch_book(
     book_id: Uuid,
     payload: UpdateBookPartialDto,
     user_id: Uuid,
-) -> Result<Option<Book>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+) -> Result<Book, BookMutationError> {
+    let mut tx = pool.begin().await.map_err(BookMutationError::Database)?;
 
-    let exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM books WHERE id = $1")
-        .bind(book_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-
-    if exists.is_none() {
-        return Ok(None);
-    }
-
-    let previous_cover: Option<String> = if payload.cover_url.is_some() {
-        sqlx::query_scalar("SELECT cover_url FROM books WHERE id = $1")
+    let existing: Option<(Uuid, Option<String>)> =
+        sqlx::query_as("SELECT library_id, cover_url FROM books WHERE id = $1")
             .bind(book_id)
             .fetch_optional(&mut *tx)
-            .await?
-            .flatten()
-    } else {
-        None
+            .await
+            .map_err(BookMutationError::Database)?;
+
+    let Some((current_library_id, previous_cover)) = existing else {
+        return Err(BookMutationError::NotFound("Book not found".to_string()));
     };
+
+    let moves_library = payload
+        .library_id
+        .is_some_and(|id| id != current_library_id);
 
     let mut query = QueryBuilder::new("UPDATE books SET ");
     let mut has_book_fields = false;
@@ -983,51 +1215,98 @@ pub async fn patch_book(
     bind_book_field!(loan_date, "loan_date");
     bind_book_field!(expected_return_date, "expected_return_date");
 
+    let current_role = match get_library_access(&mut *tx, current_library_id, user_id)
+        .await
+        .map_err(BookMutationError::Database)?
+    {
+        LibraryAccess::Role(role) => Some(role),
+        LibraryAccess::NotFound | LibraryAccess::Denied => None,
+    };
+
+    let target_role = if moves_library {
+        let target_id = payload.library_id.unwrap_or(current_library_id);
+        match get_library_access(&mut *tx, target_id, user_id)
+            .await
+            .map_err(BookMutationError::Database)?
+        {
+            LibraryAccess::NotFound => {
+                return Err(BookMutationError::NotFound(
+                    "Target library not found".to_string(),
+                ));
+            }
+            LibraryAccess::Role(role) => Some(role),
+            LibraryAccess::Denied => None,
+        }
+    } else {
+        None
+    };
+
+    authorize_patch_book(current_role, target_role, has_book_fields, moves_library)
+        .map_err(|msg| BookMutationError::Forbidden(msg.to_string()))?;
+
     if has_book_fields {
         query
             .push(", updated_at = NOW() WHERE id = ")
             .push_bind(book_id);
-        query.build().execute(&mut *tx).await?;
+        query
+            .build()
+            .execute(&mut *tx)
+            .await
+            .map_err(BookMutationError::Database)?;
+    } else {
+        drop(query);
     }
 
-    let mut ubi_query = QueryBuilder::new("UPDATE user_book_interactions SET ");
-    let mut has_ubi_fields = false;
-
-    macro_rules! bind_ubi_field {
-        ($field:ident, $col:expr) => {
-            if let Some(ref val) = payload.$field {
-                if has_ubi_fields {
-                    ubi_query.push(", ");
-                }
-                ubi_query.push(concat!($col, " = ")).push_bind(val);
-                has_ubi_fields = true;
-            }
-        };
-    }
-
-    bind_ubi_field!(read_status, "read_status");
-    bind_ubi_field!(rating, "rating");
-    bind_ubi_field!(personal_notes, "personal_notes");
-    bind_ubi_field!(reading_notes, "reading_notes");
-    bind_ubi_field!(date_started, "date_started");
-    bind_ubi_field!(date_finished, "date_finished");
+    let has_ubi_fields = payload.read_status.is_some()
+        || payload.rating.is_some()
+        || payload.personal_notes.is_some()
+        || payload.reading_notes.is_some()
+        || payload.date_started.is_some()
+        || payload.date_finished.is_some();
 
     if has_ubi_fields {
-        ubi_query.push(" WHERE user_id = ").push_bind(user_id);
-        ubi_query.push(" AND book_id = ").push_bind(book_id);
-        ubi_query.build().execute(&mut *tx).await?;
+        sqlx::query(
+            r#"
+            INSERT INTO user_book_interactions (
+                user_id, book_id, read_status, rating, personal_notes, reading_notes, date_started, date_finished
+            ) VALUES (
+                $1, $2, COALESCE($3, 'unread'), $4, $5, $6, $7, $8
+            )
+            ON CONFLICT (user_id, book_id) DO UPDATE SET
+                read_status = COALESCE($3, user_book_interactions.read_status),
+                rating = COALESCE($4, user_book_interactions.rating),
+                personal_notes = COALESCE($5, user_book_interactions.personal_notes),
+                reading_notes = COALESCE($6, user_book_interactions.reading_notes),
+                date_started = COALESCE($7, user_book_interactions.date_started),
+                date_finished = COALESCE($8, user_book_interactions.date_finished)
+            "#,
+        )
+        .bind(user_id)
+        .bind(book_id)
+        .bind(&payload.read_status)
+        .bind(payload.rating)
+        .bind(&payload.personal_notes)
+        .bind(&payload.reading_notes)
+        .bind(payload.date_started)
+        .bind(payload.date_finished)
+        .execute(&mut *tx)
+        .await
+        .map_err(BookMutationError::Database)?;
     }
 
-    let book = fetch_book_by_id(&mut tx, book_id, user_id).await?;
-    tx.commit().await?;
+    let book = fetch_book_by_id(&mut tx, book_id, user_id)
+        .await
+        .map_err(BookMutationError::Database)?;
+    tx.commit().await.map_err(BookMutationError::Database)?;
 
-    if let Some(old_cover) = previous_cover
+    if payload.cover_url.is_some()
+        && let Some(old_cover) = previous_cover
         && payload.cover_url.as_deref() != Some(old_cover.as_str())
     {
         remove_local_cover_if_unreferenced(pool, &old_cover).await;
     }
 
-    Ok(Some(book))
+    Ok(book)
 }
 
 pub async fn fetch_autocomplete_suggestions(
@@ -1113,12 +1392,59 @@ pub async fn fetch_autocomplete_suggestions(
     }
 }
 
+async fn fetch_library_for_user<'e, E>(
+    executor: E,
+    library_id: Uuid,
+    user_id: Uuid,
+) -> Result<Library, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
+    sqlx::query_as::<_, Library>(
+        "SELECT
+            l.id,
+            l.name,
+            l.description,
+            l.owner_id,
+            owner.username AS owner_username,
+            CASE
+                WHEN l.owner_id = $1 THEN 'owner'
+                ELSE COALESCE(lm.role, 'viewer')
+            END::TEXT AS role,
+            (SELECT COUNT(*)::BIGINT FROM books b WHERE b.library_id = l.id) AS book_count,
+            l.created_at,
+            l.updated_at
+         FROM libraries l
+         JOIN users owner ON owner.id = l.owner_id
+         LEFT JOIN library_members lm ON lm.library_id = l.id AND lm.user_id = $1
+         WHERE l.id = $2 AND (l.owner_id = $1 OR lm.user_id = $1)",
+    )
+    .bind(user_id)
+    .bind(library_id)
+    .fetch_one(executor)
+    .await
+}
+
 pub async fn get_libraries(pool: &PgPool, user_id: Uuid) -> Result<Vec<Library>, sqlx::Error> {
     sqlx::query_as::<_, Library>(
-        "SELECT l.* FROM libraries l 
-         LEFT JOIN library_members lm ON l.id = lm.library_id 
+        "SELECT
+            l.id,
+            l.name,
+            l.description,
+            l.owner_id,
+            owner.username AS owner_username,
+            CASE
+                WHEN l.owner_id = $1 THEN 'owner'
+                ELSE COALESCE(lm.role, 'viewer')
+            END::TEXT AS role,
+            (SELECT COUNT(*)::BIGINT FROM books b WHERE b.library_id = l.id) AS book_count,
+            l.created_at,
+            l.updated_at
+         FROM libraries l
+         JOIN users owner ON owner.id = l.owner_id
+         LEFT JOIN library_members lm ON lm.library_id = l.id AND lm.user_id = $1
          WHERE l.owner_id = $1 OR lm.user_id = $1
-         GROUP BY l.id ORDER BY l.created_at ASC",
+         ORDER BY (l.owner_id = $1) DESC, l.created_at ASC",
     )
     .bind(user_id)
     .fetch_all(pool)
@@ -1129,16 +1455,40 @@ pub async fn create_library(
     pool: &PgPool,
     payload: CreateLibraryDto,
     user_id: Uuid,
-) -> Result<Library, sqlx::Error> {
-    sqlx::query_as::<_, Library>(
-        "INSERT INTO libraries (name, description, owner_id) 
-         VALUES ($1, $2, $3) RETURNING *",
+) -> Result<Library, LibraryMutationError> {
+    let name = payload.name.trim();
+    if name.is_empty() {
+        return Err(LibraryMutationError::BadRequest(
+            "Library name cannot be empty".to_string(),
+        ));
+    }
+
+    let description = payload
+        .description
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty());
+
+    let library_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO libraries (name, description, owner_id)
+         VALUES ($1, $2, $3)
+         RETURNING id",
     )
-    .bind(payload.name)
-    .bind(payload.description)
+    .bind(name)
+    .bind(description)
     .bind(user_id)
     .fetch_one(pool)
     .await
+    .map_err(|error| {
+        if is_unique_violation(&error) {
+            LibraryMutationError::Conflict("A library with this name already exists".to_string())
+        } else {
+            LibraryMutationError::Database(error)
+        }
+    })?;
+
+    fetch_library_for_user(pool, library_id, user_id)
+        .await
+        .map_err(LibraryMutationError::Database)
 }
 
 pub async fn update_library(
@@ -1146,20 +1496,50 @@ pub async fn update_library(
     library_id: Uuid,
     payload: UpdateLibraryDto,
     user_id: Uuid,
-) -> Result<Library, sqlx::Error> {
-    sqlx::query_as::<_, Library>(
-        "UPDATE libraries SET 
+) -> Result<Library, LibraryMutationError> {
+    let name = match payload.name {
+        Some(raw) => {
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(LibraryMutationError::BadRequest(
+                    "Library name cannot be empty".to_string(),
+                ));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+
+    let description = payload.description.map(|d| d.trim().to_string());
+
+    let updated_id: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE libraries SET
             name = COALESCE($1, name),
             description = COALESCE($2, description),
             updated_at = NOW()
-         WHERE id = $3 AND owner_id = $4 RETURNING *",
+         WHERE id = $3 AND owner_id = $4
+         RETURNING id",
     )
-    .bind(payload.name)
-    .bind(payload.description)
+    .bind(name)
+    .bind(description)
     .bind(library_id)
     .bind(user_id)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await
+    .map_err(|error| {
+        if is_unique_violation(&error) {
+            LibraryMutationError::Conflict("A library with this name already exists".to_string())
+        } else {
+            LibraryMutationError::Database(error)
+        }
+    })?;
+
+    match updated_id {
+        Some(id) => fetch_library_for_user(pool, id, user_id)
+            .await
+            .map_err(LibraryMutationError::Database),
+        None => Err(LibraryMutationError::NotFound),
+    }
 }
 
 pub async fn delete_library(
@@ -1206,10 +1586,20 @@ pub async fn get_library_members(
     }
 
     sqlx::query_as::<_, LibraryMember>(
-        "SELECT lm.library_id, lm.user_id, lm.role, lm.created_at, u.username 
-         FROM library_members lm 
-         JOIN users u ON lm.user_id = u.id 
-         WHERE lm.library_id = $1",
+        "SELECT library_id, user_id, role, created_at, username
+         FROM (
+             SELECT l.id AS library_id, u.id AS user_id, 'owner'::TEXT AS role, l.created_at, u.username
+             FROM libraries l
+             JOIN users u ON u.id = l.owner_id
+             WHERE l.id = $1
+             UNION ALL
+             SELECT lm.library_id, lm.user_id, lm.role::TEXT AS role, lm.created_at, u.username
+             FROM library_members lm
+             JOIN users u ON lm.user_id = u.id
+             WHERE lm.library_id = $1
+               AND lm.user_id <> (SELECT owner_id FROM libraries WHERE id = $1)
+         ) members
+         ORDER BY (role = 'owner') DESC, LOWER(username) ASC, username ASC",
     )
     .bind(library_id)
     .fetch_all(pool)
@@ -1221,66 +1611,321 @@ pub async fn add_library_member(
     library_id: Uuid,
     payload: ShareLibraryDto,
     owner_id: Uuid,
-) -> Result<LibraryMember, sqlx::Error> {
-    let is_owner: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM libraries WHERE id = $1 AND owner_id = $2)",
-    )
-    .bind(library_id)
-    .bind(owner_id)
-    .fetch_one(pool)
-    .await?;
-    if !is_owner {
-        return Err(sqlx::Error::RowNotFound);
+) -> Result<LibraryMember, ShareLibraryError> {
+    let role = payload.role.trim().to_ascii_lowercase();
+    if role != "editor" && role != "viewer" {
+        return Err(ShareLibraryError::BadRequest(
+            "Role must be 'editor' or 'viewer'".to_string(),
+        ));
     }
 
-    let target_user_id: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM users WHERE username = $1")
-            .bind(&payload.username)
-            .fetch_optional(pool)
-            .await?;
+    let username = payload.username.trim();
+    if username.is_empty() {
+        return Err(ShareLibraryError::BadRequest(
+            "Username cannot be empty".to_string(),
+        ));
+    }
 
-    let target_user_id = match target_user_id {
+    let lib_owner_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT owner_id FROM libraries WHERE id = $1")
+            .bind(library_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ShareLibraryError::Database)?;
+
+    let lib_owner_id = match lib_owner_id {
         Some(id) => id,
-        None => return Err(sqlx::Error::RowNotFound),
+        None => return Err(ShareLibraryError::NotFound("Library not found".to_string())),
     };
+    if lib_owner_id != owner_id {
+        return Err(ShareLibraryError::Forbidden);
+    }
+
+    let target_user: Option<UserDto> = sqlx::query_as::<_, UserDto>(
+        "SELECT id, username FROM users WHERE LOWER(BTRIM(username)) = LOWER(BTRIM($1))",
+    )
+    .bind(username)
+    .fetch_optional(pool)
+    .await
+    .map_err(ShareLibraryError::Database)?;
+
+    let target_user = match target_user {
+        Some(user) => user,
+        None => return Err(ShareLibraryError::NotFound("User not found".to_string())),
+    };
+    if target_user.id == lib_owner_id {
+        return Err(ShareLibraryError::BadRequest(
+            "Cannot share a library with its owner".to_string(),
+        ));
+    }
 
     sqlx::query_as::<_, LibraryMember>(
-        "INSERT INTO library_members (library_id, user_id, role) 
-         VALUES ($1, $2, $3) 
-         ON CONFLICT (library_id, user_id) DO UPDATE SET role = EXCLUDED.role 
-         RETURNING library_id, user_id, role, created_at, $4 as username",
+        "INSERT INTO library_members (library_id, user_id, role)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (library_id, user_id) DO UPDATE SET role = EXCLUDED.role
+         RETURNING library_id, user_id, role::TEXT AS role, created_at, $4 AS username",
     )
     .bind(library_id)
-    .bind(target_user_id)
-    .bind(payload.role)
-    .bind(payload.username)
+    .bind(target_user.id)
+    .bind(role)
+    .bind(target_user.username)
     .fetch_one(pool)
     .await
+    .map_err(ShareLibraryError::Database)
 }
 
 pub async fn remove_library_member(
     pool: &PgPool,
     library_id: Uuid,
     target_user_id: Uuid,
-    owner_id: Uuid,
-) -> Result<u64, sqlx::Error> {
-    let is_owner: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM libraries WHERE id = $1 AND owner_id = $2)",
-    )
-    .bind(library_id)
-    .bind(owner_id)
-    .fetch_one(pool)
-    .await?;
-    if !is_owner {
-        return Err(sqlx::Error::RowNotFound);
+    requester_id: Uuid,
+) -> Result<u64, ShareLibraryError> {
+    let lib_owner_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT owner_id FROM libraries WHERE id = $1")
+            .bind(library_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(ShareLibraryError::Database)?;
+
+    let lib_owner_id = match lib_owner_id {
+        Some(id) => id,
+        None => return Err(ShareLibraryError::NotFound("Library not found".to_string())),
+    };
+
+    let is_owner = lib_owner_id == requester_id;
+    let is_self_leave = requester_id == target_user_id && target_user_id != lib_owner_id;
+    if !is_owner && !is_self_leave {
+        return Err(ShareLibraryError::Forbidden);
+    }
+    if target_user_id == lib_owner_id {
+        return Err(ShareLibraryError::BadRequest(
+            "Library owner cannot be removed; transfer ownership or delete the library instead"
+                .to_string(),
+        ));
     }
 
     let result = sqlx::query("DELETE FROM library_members WHERE library_id = $1 AND user_id = $2")
         .bind(library_id)
         .bind(target_user_id)
         .execute(pool)
-        .await?;
+        .await
+        .map_err(ShareLibraryError::Database)?;
     Ok(result.rows_affected())
+}
+
+pub async fn transfer_library_ownership(
+    pool: &PgPool,
+    library_id: Uuid,
+    payload: TransferLibraryDto,
+    requester_id: Uuid,
+) -> Result<Library, TransferLibraryError> {
+    let target_username = payload.target_username.trim();
+    if target_username.is_empty() {
+        return Err(TransferLibraryError::BadRequest(
+            "Target username cannot be empty".to_string(),
+        ));
+    }
+    if payload.password.is_empty() {
+        return Err(TransferLibraryError::BadRequest(
+            "Password confirmation is required".to_string(),
+        ));
+    }
+
+    let password_hash: Option<String> =
+        sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+            .bind(requester_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(TransferLibraryError::Database)?;
+
+    let password_hash = match password_hash {
+        Some(hash) => hash,
+        None => return Err(TransferLibraryError::Unauthorized),
+    };
+    if !crate::auth::verify_password(&password_hash, &payload.password) {
+        return Err(TransferLibraryError::Unauthorized);
+    }
+
+    let mut tx = pool.begin().await.map_err(TransferLibraryError::Database)?;
+
+    let current_owner_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT owner_id FROM libraries WHERE id = $1 FOR UPDATE")
+            .bind(library_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(TransferLibraryError::Database)?;
+
+    let current_owner_id = match current_owner_id {
+        Some(id) => id,
+        None => {
+            return Err(TransferLibraryError::NotFound(
+                "Library not found".to_string(),
+            ));
+        }
+    };
+    if current_owner_id != requester_id {
+        return Err(TransferLibraryError::Forbidden);
+    }
+
+    let target_user: Option<UserDto> = sqlx::query_as::<_, UserDto>(
+        "SELECT id, username FROM users WHERE LOWER(BTRIM(username)) = LOWER(BTRIM($1))",
+    )
+    .bind(target_username)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(TransferLibraryError::Database)?;
+
+    let target_user = match target_user {
+        Some(user) => user,
+        None => {
+            return Err(TransferLibraryError::NotFound(
+                "Target user not found".to_string(),
+            ));
+        }
+    };
+    if target_user.id == requester_id {
+        return Err(TransferLibraryError::BadRequest(
+            "Cannot transfer a library to yourself".to_string(),
+        ));
+    }
+
+    sqlx::query("UPDATE libraries SET owner_id = $1, updated_at = NOW() WHERE id = $2")
+        .bind(target_user.id)
+        .bind(library_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| {
+            if is_unique_violation(&error) {
+                TransferLibraryError::Conflict(
+                    "Target user already owns a library with this name".to_string(),
+                )
+            } else {
+                TransferLibraryError::Database(error)
+            }
+        })?;
+
+    sqlx::query("DELETE FROM library_members WHERE library_id = $1 AND user_id = $2")
+        .bind(library_id)
+        .bind(target_user.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(TransferLibraryError::Database)?;
+
+    if payload.keep_previous_owner_as_editor {
+        sqlx::query(
+            "INSERT INTO library_members (library_id, user_id, role)
+             VALUES ($1, $2, 'editor')
+             ON CONFLICT (library_id, user_id) DO UPDATE SET role = 'editor'",
+        )
+        .bind(library_id)
+        .bind(requester_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(TransferLibraryError::Database)?;
+    } else {
+        sqlx::query("DELETE FROM library_members WHERE library_id = $1 AND user_id = $2")
+            .bind(library_id)
+            .bind(requester_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(TransferLibraryError::Database)?;
+    }
+
+    let library = fetch_library_for_user(&mut *tx, library_id, target_user.id)
+        .await
+        .map_err(TransferLibraryError::Database)?;
+
+    tx.commit().await.map_err(TransferLibraryError::Database)?;
+    Ok(library)
+}
+
+pub fn group_duplicate_books(books: Vec<DuplicateBookSummary>) -> Vec<DuplicateGroup> {
+    let mut by_isbn13: BTreeMap<String, Vec<DuplicateBookSummary>> = BTreeMap::new();
+    let mut by_isbn10: BTreeMap<String, Vec<DuplicateBookSummary>> = BTreeMap::new();
+    let mut by_title_author: BTreeMap<String, Vec<DuplicateBookSummary>> = BTreeMap::new();
+
+    for book in books {
+        if let Some(raw_isbn13) = book.isbn_13.as_deref() {
+            let normalized = clean_identifier(raw_isbn13);
+            if !normalized.is_empty() {
+                by_isbn13.entry(normalized).or_default().push(book.clone());
+            }
+        }
+
+        if let Some(raw_isbn10) = book.isbn_10.as_deref() {
+            let normalized = clean_identifier(raw_isbn10);
+            if !normalized.is_empty() {
+                by_isbn10.entry(normalized).or_default().push(book.clone());
+            }
+        }
+
+        let title_key = book.title.trim().to_lowercase();
+        let author_key = book
+            .authors
+            .first()
+            .map(|a| a.trim().to_lowercase())
+            .unwrap_or_default();
+        if !title_key.is_empty() && !author_key.is_empty() {
+            let composite = format!("{title_key}|{author_key}");
+            by_title_author.entry(composite).or_default().push(book);
+        }
+    }
+
+    let mut groups = Vec::new();
+    let mut seen_sets: HashSet<Vec<Uuid>> = HashSet::new();
+
+    for (reason, map) in [
+        ("isbn_13", by_isbn13),
+        ("isbn_10", by_isbn10),
+        ("title_author", by_title_author),
+    ] {
+        for (key, mut matches) in map {
+            if matches.len() < 2 {
+                continue;
+            }
+            matches.sort_by_key(|b| (b.catalog_number, b.id));
+            let mut id_set: Vec<Uuid> = matches.iter().map(|b| b.id).collect();
+            id_set.sort();
+            if seen_sets.insert(id_set) {
+                groups.push(DuplicateGroup {
+                    reason: reason.to_string(),
+                    key,
+                    books: matches,
+                });
+            }
+        }
+    }
+
+    groups
+}
+
+pub async fn find_library_duplicates(
+    pool: &PgPool,
+    library_id: Uuid,
+    requester_id: Uuid,
+) -> Result<Vec<DuplicateGroup>, sqlx::Error> {
+    let is_authorized = check_library_permission(
+        pool,
+        library_id,
+        requester_id,
+        vec!["owner", "editor", "viewer"],
+    )
+    .await?;
+    if !is_authorized {
+        return Err(sqlx::Error::RowNotFound);
+    }
+
+    let books = sqlx::query_as::<_, DuplicateBookSummary>(
+        "SELECT id, catalog_number, title, authors, isbn_13, isbn_10, publisher
+         FROM books
+         WHERE library_id = $1
+         ORDER BY catalog_number ASC, id ASC",
+    )
+    .bind(library_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(group_duplicate_books(books))
 }
 
 pub async fn check_library_permission(
@@ -1387,5 +2032,152 @@ mod tests {
         assert!(root.exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn make_summary(
+        catalog_number: i32,
+        title: &str,
+        authors: &[&str],
+        isbn_13: Option<&str>,
+        isbn_10: Option<&str>,
+    ) -> DuplicateBookSummary {
+        DuplicateBookSummary {
+            id: Uuid::new_v4(),
+            catalog_number,
+            title: title.to_string(),
+            authors: authors.iter().map(|a| (*a).to_string()).collect(),
+            isbn_13: isbn_13.map(str::to_string),
+            isbn_10: isbn_10.map(str::to_string),
+            publisher: None,
+        }
+    }
+
+    #[test]
+    fn detects_isbn13_and_isbn10_duplicates_ignoring_hyphens_and_spaces() {
+        let a = make_summary(1, "Dune", &["Frank Herbert"], Some("978-0441172719"), None);
+        let b = make_summary(
+            2,
+            "Dune (Paperback)",
+            &["Frank Herbert"],
+            Some("978 0441172719"),
+            None,
+        );
+        let c = make_summary(
+            3,
+            "Neuromancer",
+            &["William Gibson"],
+            None,
+            Some("0-441-56959-5"),
+        );
+        let d = make_summary(
+            4,
+            "Neuromante",
+            &["William Gibson"],
+            None,
+            Some("0441569595"),
+        );
+
+        let groups = group_duplicate_books(vec![a.clone(), b.clone(), c.clone(), d.clone()]);
+        assert_eq!(groups.len(), 2);
+
+        assert_eq!(groups[0].reason, "isbn_13");
+        assert_eq!(groups[0].key, "9780441172719");
+        assert_eq!(groups[0].books, vec![a, b]);
+
+        assert_eq!(groups[1].reason, "isbn_10");
+        assert_eq!(groups[1].key, "0441569595");
+        assert_eq!(groups[1].books, vec![c, d]);
+    }
+
+    #[test]
+    fn detects_title_author_duplicates_and_skips_overlapping_groups() {
+        let a = make_summary(
+            1,
+            "Foundation",
+            &["Isaac Asimov"],
+            Some("9780553293357"),
+            Some("0553293354"),
+        );
+        let b = make_summary(
+            2,
+            "  foundation ",
+            &["isaac asimov"],
+            Some("9780553293357"),
+            Some("0553293354"),
+        );
+        let c = make_summary(3, "El Quijote", &["Miguel de Cervantes"], None, None);
+        let d = make_summary(4, "  el quijote", &["  miguel de cervantes "], None, None);
+
+        let groups = group_duplicate_books(vec![a.clone(), b.clone(), c.clone(), d.clone()]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].reason, "isbn_13");
+        assert_eq!(groups[0].books, vec![a, b]);
+        assert_eq!(groups[1].reason, "title_author");
+        assert_eq!(groups[1].key, "el quijote|miguel de cervantes");
+        assert_eq!(groups[1].books, vec![c, d]);
+    }
+
+    #[test]
+    fn returns_empty_groups_when_no_duplicates_exist() {
+        let a = make_summary(1, "Dune", &["Frank Herbert"], Some("9780441172719"), None);
+        let b = make_summary(
+            2,
+            "Foundation",
+            &["Isaac Asimov"],
+            Some("9780553293357"),
+            None,
+        );
+        assert!(group_duplicate_books(vec![a, b]).is_empty());
+    }
+
+    #[test]
+    fn parses_library_roles_and_write_capabilities() {
+        assert_eq!(parse_library_role("owner"), Some(LibraryRole::Owner));
+        assert_eq!(parse_library_role(" EDITOR "), Some(LibraryRole::Editor));
+        assert_eq!(parse_library_role("Viewer"), Some(LibraryRole::Viewer));
+        assert_eq!(parse_library_role("admin"), None);
+
+        assert!(can_write_books(Some(LibraryRole::Owner)));
+        assert!(can_write_books(Some(LibraryRole::Editor)));
+        assert!(!can_write_books(Some(LibraryRole::Viewer)));
+        assert!(!can_write_books(None));
+    }
+
+    #[test]
+    fn authorizes_patch_book_by_role_and_scope() {
+        assert!(authorize_patch_book(None, None, false, false).is_err());
+        assert!(authorize_patch_book(Some(LibraryRole::Viewer), None, false, false).is_ok());
+        assert!(authorize_patch_book(Some(LibraryRole::Viewer), None, true, false).is_err());
+        assert!(authorize_patch_book(Some(LibraryRole::Editor), None, true, false).is_ok());
+        assert!(authorize_patch_book(Some(LibraryRole::Owner), None, true, false).is_ok());
+
+        assert!(
+            authorize_patch_book(
+                Some(LibraryRole::Editor),
+                Some(LibraryRole::Viewer),
+                true,
+                true
+            )
+            .is_err()
+        );
+        assert!(authorize_patch_book(Some(LibraryRole::Editor), None, true, true).is_err());
+        assert!(
+            authorize_patch_book(
+                Some(LibraryRole::Editor),
+                Some(LibraryRole::Owner),
+                true,
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            authorize_patch_book(
+                Some(LibraryRole::Owner),
+                Some(LibraryRole::Editor),
+                true,
+                true
+            )
+            .is_ok()
+        );
     }
 }

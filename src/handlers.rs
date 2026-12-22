@@ -17,8 +17,9 @@ use crate::{
     integration,
     models::{
         AuthRequest, AuthResponse, BatchDeleteRequest, Book, BookFilterQuery, BookMetadataResponse,
-        CreateBookDto, CreateLibraryDto, ExportRequest, Library, LibraryMember, PaginatedBooks,
-        ShareLibraryDto, UpdateBookPartialDto, UpdateLibraryDto, UpdateUserDto, UserDto,
+        CreateBookDto, CreateLibraryDto, DuplicateGroup, ExportRequest, Library, LibraryMember,
+        PaginatedBooks, ShareLibraryDto, TransferLibraryDto, UpdateBookPartialDto,
+        UpdateLibraryDto, UpdateUserDto, UserDto,
     },
     repository,
 };
@@ -110,11 +111,33 @@ impl genpdf::elements::CellDecorator for CleanTableDecorator {
     }
 }
 
+const MAX_PREFERENCES_BYTES: usize = 65_536;
+
+fn validate_preferences_payload(value: &serde_json::Value) -> Result<(), (StatusCode, String)> {
+    if !value.is_object() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Preferences payload must be a JSON object".to_string(),
+        ));
+    }
+    let byte_len = serde_json::to_vec(value)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid JSON payload".to_string()))?
+        .len();
+    if byte_len > MAX_PREFERENCES_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Preferences payload exceeds 64KB limit".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(FromRow)]
 struct UserAuthRecord {
     id: Uuid,
     username: String,
     password_hash: String,
+    preferences: serde_json::Value,
 }
 
 pub async fn login(
@@ -122,7 +145,7 @@ pub async fn login(
     Json(payload): Json<AuthRequest>,
 ) -> Result<Json<AuthResponse>, (StatusCode, String)> {
     let record = sqlx::query_as::<_, UserAuthRecord>(
-        "SELECT id, username, password_hash FROM users WHERE username = $1",
+        "SELECT id, username, password_hash, preferences FROM users WHERE LOWER(BTRIM(username)) = LOWER(BTRIM($1))",
     )
     .bind(&payload.username)
     .fetch_optional(&pool)
@@ -144,6 +167,7 @@ pub async fn login(
                 id: user.id,
                 username: user.username,
             },
+            preferences: user.preferences,
         }));
     }
 
@@ -155,14 +179,30 @@ pub async fn update_profile(
     State(pool): State<PgPool>,
     Json(payload): Json<UpdateUserDto>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    if payload.username.is_none() && payload.password.is_none() {
+    let trimmed_username = payload.username.as_deref().map(str::trim);
+    if let Some(username) = trimmed_username
+        && username.is_empty()
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Username cannot be empty".to_string(),
+        ));
+    }
+    if payload.password.as_deref() == Some("") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Password cannot be empty".to_string(),
+        ));
+    }
+
+    if trimmed_username.is_none() && payload.password.is_none() {
         return Ok(StatusCode::NO_CONTENT);
     }
 
     let mut query = sqlx::QueryBuilder::new("UPDATE users SET ");
     let mut has_fields = false;
 
-    if let Some(ref username) = payload.username {
+    if let Some(username) = trimmed_username {
         query.push("username = ").push_bind(username);
         has_fields = true;
     }
@@ -182,17 +222,172 @@ pub async fn update_profile(
 
     query.push(" WHERE id = ").push_bind(claims.sub);
 
-    let result = query
-        .build()
-        .execute(&pool)
-        .await
-        .map_err(|_| (StatusCode::CONFLICT, "Username likely in use".to_string()))?;
+    let result = query.build().execute(&pool).await.map_err(|error| {
+        if let sqlx::Error::Database(ref db_err) = error
+            && db_err.code().as_deref() == Some("23505")
+        {
+            return (StatusCode::CONFLICT, "Username already in use".to_string());
+        }
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Database error: {}", error),
+        )
+    })?;
 
     if result.rows_affected() > 0 {
         Ok(StatusCode::OK)
     } else {
         Err((StatusCode::NOT_FOUND, "User not found".to_string()))
     }
+}
+
+pub async fn get_user_preferences(
+    claims: Claims,
+    State(pool): State<PgPool>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let preferences: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT preferences FROM users WHERE id = $1")
+            .bind(claims.sub)
+            .fetch_optional(&pool)
+            .await
+            .map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Database error: {}", error),
+                )
+            })?;
+
+    match preferences {
+        Some(value) => Ok(Json(value)),
+        None => Err((StatusCode::NOT_FOUND, "User not found".to_string())),
+    }
+}
+
+fn merge_preferences(existing: serde_json::Value, patch: serde_json::Value) -> serde_json::Value {
+    let mut base = match existing {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+
+    let serde_json::Value::Object(patch_map) = patch else {
+        return serde_json::Value::Object(base);
+    };
+
+    for (key, value) in patch_map {
+        if key == "devices"
+            && let serde_json::Value::Object(incoming_devices) = value
+        {
+            let existing_devices = base
+                .entry(key)
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            if let serde_json::Value::Object(devices_map) = existing_devices {
+                for (device_key, device_value) in incoming_devices {
+                    if let serde_json::Value::Object(incoming_prefs) = device_value {
+                        let target = devices_map
+                            .entry(device_key)
+                            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                        if let serde_json::Value::Object(target_map) = target {
+                            for (pref_key, pref_value) in incoming_prefs {
+                                target_map.insert(pref_key, pref_value);
+                            }
+                        } else {
+                            *target = serde_json::Value::Object(incoming_prefs);
+                        }
+                    } else {
+                        devices_map.insert(device_key, device_value);
+                    }
+                }
+            } else {
+                *existing_devices = serde_json::Value::Object(incoming_devices);
+            }
+        } else {
+            base.insert(key, value);
+        }
+    }
+
+    serde_json::Value::Object(base)
+}
+
+pub async fn update_user_preferences(
+    claims: Claims,
+    State(pool): State<PgPool>,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    validate_preferences_payload(&payload)?;
+
+    let updated: Option<serde_json::Value> =
+        sqlx::query_scalar("UPDATE users SET preferences = $1 WHERE id = $2 RETURNING preferences")
+            .bind(&payload)
+            .bind(claims.sub)
+            .fetch_optional(&pool)
+            .await
+            .map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Database error: {}", error),
+                )
+            })?;
+
+    match updated {
+        Some(value) => Ok(Json(value)),
+        None => Err((StatusCode::NOT_FOUND, "User not found".to_string())),
+    }
+}
+
+pub async fn patch_user_preferences(
+    claims: Claims,
+    State(pool): State<PgPool>,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    validate_preferences_payload(&payload)?;
+
+    let mut tx = pool.begin().await.map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Database error: {}", error),
+        )
+    })?;
+
+    let existing: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT preferences FROM users WHERE id = $1 FOR UPDATE")
+            .bind(claims.sub)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Database error: {}", error),
+                )
+            })?;
+
+    let Some(existing_value) = existing else {
+        return Err((StatusCode::NOT_FOUND, "User not found".to_string()));
+    };
+
+    let merged = merge_preferences(existing_value, payload);
+    validate_preferences_payload(&merged)?;
+
+    let updated: serde_json::Value =
+        sqlx::query_scalar("UPDATE users SET preferences = $1 WHERE id = $2 RETURNING preferences")
+            .bind(&merged)
+            .bind(claims.sub)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Database error: {}", error),
+                )
+            })?;
+
+    tx.commit().await.map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Database error: {}", error),
+        )
+    })?;
+
+    Ok(Json(updated))
 }
 
 #[derive(Deserialize, Default)]
@@ -229,6 +424,52 @@ pub async fn get_all_books(
     }
 }
 
+fn map_book_mutation_error(error: repository::BookMutationError) -> (StatusCode, String) {
+    match error {
+        repository::BookMutationError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
+        repository::BookMutationError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg),
+        repository::BookMutationError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
+        repository::BookMutationError::Database(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Database error: {}", err),
+        ),
+    }
+}
+
+fn escape_xml_text(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn sanitize_xml_tag(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut last_was_underscore = false;
+    for c in label.chars() {
+        if c.is_ascii_alphanumeric() || c == '-' {
+            out.push(c.to_ascii_lowercase());
+            last_was_underscore = false;
+        } else if !last_was_underscore {
+            out.push('_');
+            last_was_underscore = true;
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        "field".to_string()
+    } else if trimmed
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic())
+    {
+        trimmed.to_string()
+    } else {
+        format!("field_{trimmed}")
+    }
+}
+
 pub async fn create_book(
     claims: Claims,
     State(pool): State<PgPool>,
@@ -236,19 +477,16 @@ pub async fn create_book(
 ) -> Result<(StatusCode, Json<Book>), (StatusCode, String)> {
     match repository::create_book(&pool, payload, claims.sub).await {
         Ok(book) => Ok((StatusCode::CREATED, Json(book))),
-        Err(error) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to create book: {}", error),
-        )),
+        Err(error) => Err(map_book_mutation_error(error)),
     }
 }
 
 pub async fn delete_book(
-    _claims: Claims,
+    claims: Claims,
     State(pool): State<PgPool>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    match repository::delete_book(&pool, id).await {
+    match repository::delete_book(&pool, id, claims.sub).await {
         Ok(rows_affected) => {
             if rows_affected > 0 {
                 Ok(StatusCode::NO_CONTENT)
@@ -256,10 +494,7 @@ pub async fn delete_book(
                 Err((StatusCode::NOT_FOUND, "Book not found".to_string()))
             }
         }
-        Err(error) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to delete book: {}", error),
-        )),
+        Err(error) => Err(map_book_mutation_error(error)),
     }
 }
 
@@ -270,12 +505,8 @@ pub async fn update_book(
     Json(payload): Json<CreateBookDto>,
 ) -> Result<Json<Book>, (StatusCode, String)> {
     match repository::update_book(&pool, id, payload, claims.sub).await {
-        Ok(Some(book)) => Ok(Json(book)),
-        Ok(None) => Err((StatusCode::NOT_FOUND, "Book not found".to_string())),
-        Err(error) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to update book: {}", error),
-        )),
+        Ok(book) => Ok(Json(book)),
+        Err(error) => Err(map_book_mutation_error(error)),
     }
 }
 
@@ -357,11 +588,11 @@ pub async fn get_autocomplete(
 }
 
 pub async fn delete_books_batch(
-    _claims: Claims,
+    claims: Claims,
     State(pool): State<PgPool>,
     Json(payload): Json<BatchDeleteRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    match repository::delete_books_batch(&pool, payload.ids).await {
+    match repository::delete_books_batch(&pool, payload.ids, claims.sub).await {
         Ok(rows_affected) => {
             if rows_affected > 0 {
                 Ok(StatusCode::NO_CONTENT)
@@ -369,10 +600,7 @@ pub async fn delete_books_batch(
                 Err((StatusCode::NOT_FOUND, "No books found".to_string()))
             }
         }
-        Err(error) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to delete batch: {}", error),
-        )),
+        Err(error) => Err(map_book_mutation_error(error)),
     }
 }
 
@@ -601,18 +829,14 @@ pub async fn export_xml(
                     }
                     _ => "".to_string(),
                 };
-                let safe_val = cell_val
-                    .replace("<", "&lt;")
-                    .replace(">", "&gt;")
-                    .replace("&", "&amp;");
+                let safe_val = escape_xml_text(&cell_val);
                 let label = payload
                     .column_labels
                     .as_ref()
                     .and_then(|m| m.get(col))
                     .cloned()
                     .unwrap_or_else(|| col.clone());
-                // XML tags can't have spaces, so replace spaces with underscores if using labels
-                let tag_name = label.replace(" ", "_").to_lowercase();
+                let tag_name = sanitize_xml_tag(&label);
                 xml_data.push_str(&format!("    <{}>{}</{}>\n", tag_name, safe_val, tag_name));
             }
             xml_data.push_str("  </book>\n");
@@ -770,12 +994,8 @@ pub async fn patch_book(
     Json(payload): Json<UpdateBookPartialDto>,
 ) -> Result<Json<Book>, (StatusCode, String)> {
     match repository::patch_book(&pool, id, payload, claims.sub).await {
-        Ok(Some(book)) => Ok(Json(book)),
-        Ok(None) => Err((StatusCode::NOT_FOUND, "Book not found".to_string())),
-        Err(error) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to patch book: {}", error),
-        )),
+        Ok(book) => Ok(Json(book)),
+        Err(error) => Err(map_book_mutation_error(error)),
     }
 }
 
@@ -793,10 +1013,19 @@ pub async fn create_library(
     claims: Claims,
     State(pool): State<PgPool>,
     Json(payload): Json<CreateLibraryDto>,
-) -> Result<Json<Library>, StatusCode> {
+) -> Result<Json<Library>, (StatusCode, String)> {
     match repository::create_library(&pool, payload, claims.sub).await {
         Ok(lib) => Ok(Json(lib)),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Err(repository::LibraryMutationError::BadRequest(msg)) => {
+            Err((StatusCode::BAD_REQUEST, msg))
+        }
+        Err(repository::LibraryMutationError::Conflict(msg)) => Err((StatusCode::CONFLICT, msg)),
+        Err(repository::LibraryMutationError::NotFound) => {
+            Err((StatusCode::NOT_FOUND, "Library not found".to_string()))
+        }
+        Err(repository::LibraryMutationError::Database(err)) => {
+            Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+        }
     }
 }
 
@@ -805,10 +1034,19 @@ pub async fn update_library(
     State(pool): State<PgPool>,
     Path(id): Path<Uuid>,
     Json(payload): Json<UpdateLibraryDto>,
-) -> Result<Json<Library>, StatusCode> {
+) -> Result<Json<Library>, (StatusCode, String)> {
     match repository::update_library(&pool, id, payload, claims.sub).await {
         Ok(lib) => Ok(Json(lib)),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Err(repository::LibraryMutationError::BadRequest(msg)) => {
+            Err((StatusCode::BAD_REQUEST, msg))
+        }
+        Err(repository::LibraryMutationError::Conflict(msg)) => Err((StatusCode::CONFLICT, msg)),
+        Err(repository::LibraryMutationError::NotFound) => {
+            Err((StatusCode::NOT_FOUND, "Library not found".to_string()))
+        }
+        Err(repository::LibraryMutationError::Database(err)) => {
+            Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+        }
     }
 }
 
@@ -846,11 +1084,18 @@ pub async fn add_library_member(
     State(pool): State<PgPool>,
     Path(id): Path<Uuid>,
     Json(payload): Json<ShareLibraryDto>,
-) -> Result<Json<LibraryMember>, StatusCode> {
+) -> Result<Json<LibraryMember>, (StatusCode, String)> {
     match repository::add_library_member(&pool, id, payload, claims.sub).await {
         Ok(member) => Ok(Json(member)),
-        Err(sqlx::Error::RowNotFound) => Err(StatusCode::NOT_FOUND),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Err(repository::ShareLibraryError::BadRequest(msg)) => Err((StatusCode::BAD_REQUEST, msg)),
+        Err(repository::ShareLibraryError::Forbidden) => Err((
+            StatusCode::FORBIDDEN,
+            "Only the library owner can manage members".to_string(),
+        )),
+        Err(repository::ShareLibraryError::NotFound(msg)) => Err((StatusCode::NOT_FOUND, msg)),
+        Err(repository::ShareLibraryError::Database(err)) => {
+            Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+        }
     }
 }
 
@@ -858,16 +1103,205 @@ pub async fn remove_library_member(
     claims: Claims,
     State(pool): State<PgPool>,
     Path((lib_id, user_id)): Path<(Uuid, Uuid)>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, (StatusCode, String)> {
     match repository::remove_library_member(&pool, lib_id, user_id, claims.sub).await {
         Ok(affected) => {
             if affected > 0 {
                 Ok(StatusCode::NO_CONTENT)
             } else {
-                Err(StatusCode::NOT_FOUND)
+                Err((
+                    StatusCode::NOT_FOUND,
+                    "Library member not found".to_string(),
+                ))
             }
         }
-        Err(sqlx::Error::RowNotFound) => Err(StatusCode::NOT_FOUND),
+        Err(repository::ShareLibraryError::BadRequest(msg)) => Err((StatusCode::BAD_REQUEST, msg)),
+        Err(repository::ShareLibraryError::Forbidden) => Err((
+            StatusCode::FORBIDDEN,
+            "Not allowed to remove this member".to_string(),
+        )),
+        Err(repository::ShareLibraryError::NotFound(msg)) => Err((StatusCode::NOT_FOUND, msg)),
+        Err(repository::ShareLibraryError::Database(err)) => {
+            Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+        }
+    }
+}
+
+pub async fn leave_library(
+    claims: Claims,
+    State(pool): State<PgPool>,
+    Path(lib_id): Path<Uuid>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    match repository::remove_library_member(&pool, lib_id, claims.sub, claims.sub).await {
+        Ok(affected) => {
+            if affected > 0 {
+                Ok(StatusCode::NO_CONTENT)
+            } else {
+                Err((
+                    StatusCode::NOT_FOUND,
+                    "Library membership not found".to_string(),
+                ))
+            }
+        }
+        Err(repository::ShareLibraryError::BadRequest(msg)) => Err((StatusCode::BAD_REQUEST, msg)),
+        Err(repository::ShareLibraryError::Forbidden) => Err((
+            StatusCode::FORBIDDEN,
+            "Not allowed to leave this library".to_string(),
+        )),
+        Err(repository::ShareLibraryError::NotFound(msg)) => Err((StatusCode::NOT_FOUND, msg)),
+        Err(repository::ShareLibraryError::Database(err)) => {
+            Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+        }
+    }
+}
+
+pub async fn transfer_library(
+    claims: Claims,
+    State(pool): State<PgPool>,
+    Path(id): Path<Uuid>,
+    Json(payload): Json<TransferLibraryDto>,
+) -> Result<Json<Library>, (StatusCode, String)> {
+    match repository::transfer_library_ownership(&pool, id, payload, claims.sub).await {
+        Ok(lib) => Ok(Json(lib)),
+        Err(repository::TransferLibraryError::BadRequest(msg)) => {
+            Err((StatusCode::BAD_REQUEST, msg))
+        }
+        Err(repository::TransferLibraryError::Unauthorized) => {
+            Err((StatusCode::UNAUTHORIZED, "Invalid password".to_string()))
+        }
+        Err(repository::TransferLibraryError::Forbidden) => Err((
+            StatusCode::FORBIDDEN,
+            "Only the library owner can transfer ownership".to_string(),
+        )),
+        Err(repository::TransferLibraryError::NotFound(msg)) => Err((StatusCode::NOT_FOUND, msg)),
+        Err(repository::TransferLibraryError::Conflict(msg)) => Err((StatusCode::CONFLICT, msg)),
+        Err(repository::TransferLibraryError::Database(err)) => {
+            Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+        }
+    }
+}
+
+pub async fn get_library_duplicates(
+    claims: Claims,
+    State(pool): State<PgPool>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<DuplicateGroup>>, StatusCode> {
+    match repository::find_library_duplicates(&pool, id, claims.sub).await {
+        Ok(groups) => Ok(Json(groups)),
+        Err(sqlx::Error::RowNotFound) => Err(StatusCode::FORBIDDEN),
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preferences_validation_accepts_object_and_rejects_invalid_payloads() {
+        let valid = serde_json::json!({ "locale": "es", "theme": "sky" });
+        assert!(validate_preferences_payload(&valid).is_ok());
+
+        let array_payload = serde_json::json!(["es"]);
+        assert_eq!(
+            validate_preferences_payload(&array_payload).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let primitive_payload = serde_json::json!("es");
+        assert_eq!(
+            validate_preferences_payload(&primitive_payload)
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let oversized = serde_json::json!({ "blob": "a".repeat(MAX_PREFERENCES_BYTES + 10) });
+        assert_eq!(
+            validate_preferences_payload(&oversized).unwrap_err().0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
+
+    #[test]
+    fn merge_preferences_preserves_top_level_and_device_buckets() {
+        let initial = serde_json::json!({
+            "locale": "es",
+            "theme": "sky",
+            "devices": {
+                "desktop": {
+                    "zoom_level": 100,
+                    "column_sizes": { "title": 280, "authors": 180 }
+                },
+                "mobile": {
+                    "zoom_level": 95,
+                    "active_view": "table"
+                }
+            }
+        });
+
+        let patch_top = merge_preferences(
+            initial,
+            serde_json::json!({ "sort_by": "title", "sort_order": "asc" }),
+        );
+        assert_eq!(patch_top["locale"], "es");
+        assert_eq!(patch_top["sort_by"], "title");
+        assert_eq!(patch_top["devices"]["mobile"]["zoom_level"], 95);
+
+        let patch_mobile = merge_preferences(
+            patch_top,
+            serde_json::json!({
+                "devices": {
+                    "mobile": { "active_view": "mosaic" }
+                }
+            }),
+        );
+        assert_eq!(patch_mobile["devices"]["mobile"]["zoom_level"], 95);
+        assert_eq!(patch_mobile["devices"]["mobile"]["active_view"], "mosaic");
+        assert_eq!(patch_mobile["devices"]["desktop"]["zoom_level"], 100);
+        assert_eq!(
+            patch_mobile["devices"]["desktop"]["column_sizes"]["title"],
+            280
+        );
+
+        let reset_desktop_widths = merge_preferences(
+            patch_mobile,
+            serde_json::json!({
+                "devices": {
+                    "desktop": { "column_sizes": {} }
+                }
+            }),
+        );
+        assert_eq!(
+            reset_desktop_widths["devices"]["desktop"]["column_sizes"],
+            serde_json::json!({})
+        );
+        assert_eq!(
+            reset_desktop_widths["devices"]["desktop"]["zoom_level"],
+            100
+        );
+        assert_eq!(
+            reset_desktop_widths["devices"]["mobile"]["active_view"],
+            "mosaic"
+        );
+    }
+
+    #[test]
+    fn escapes_xml_text_without_double_escaping() {
+        let escaped = escape_xml_text("A & B <tag> \"quote\" 'single'");
+        assert_eq!(
+            escaped,
+            "A &amp; B &lt;tag&gt; &quot;quote&quot; &apos;single&apos;"
+        );
+    }
+
+    #[test]
+    fn sanitizes_xml_tags_to_valid_lowercase_names() {
+        assert_eq!(sanitize_xml_tag("Publish Date"), "publish_date");
+        assert_eq!(sanitize_xml_tag("Edición / Año"), "edici_n_a_o");
+        assert_eq!(sanitize_xml_tag("1st Edition"), "field_1st_edition");
+        assert_eq!(sanitize_xml_tag("A & B"), "a_b");
+        assert_eq!(sanitize_xml_tag("   "), "field");
+        assert_eq!(sanitize_xml_tag("-leading-dash"), "field_-leading-dash");
     }
 }
