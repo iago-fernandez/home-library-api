@@ -156,8 +156,20 @@ async fn main() {
             get(handlers::get_library_members).post(handlers::add_library_member),
         )
         .route(
+            "/api/libraries/{id}/members/me",
+            delete(handlers::leave_library),
+        )
+        .route(
             "/api/libraries/{id}/members/{user_id}",
             delete(handlers::remove_library_member),
+        )
+        .route(
+            "/api/libraries/{id}/transfer",
+            post(handlers::transfer_library),
+        )
+        .route(
+            "/api/libraries/{id}/duplicates",
+            get(handlers::get_library_duplicates),
         )
         .route(
             "/api/lookup/metadata/{identifier}",

@@ -36,6 +36,9 @@ pub struct Library {
     pub name: String,
     pub description: Option<String>,
     pub owner_id: Uuid,
+    pub owner_username: String,
+    pub role: String,
+    pub book_count: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -52,6 +55,18 @@ pub struct UpdateLibraryDto {
     pub description: Option<String>,
 }
 
+fn default_keep_previous_owner_as_editor() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TransferLibraryDto {
+    pub target_username: String,
+    pub password: String,
+    #[serde(default = "default_keep_previous_owner_as_editor")]
+    pub keep_previous_owner_as_editor: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize, FromRow)]
 pub struct LibraryMember {
     pub library_id: Uuid,
@@ -65,6 +80,24 @@ pub struct LibraryMember {
 pub struct ShareLibraryDto {
     pub username: String,
     pub role: String, // 'editor', 'viewer'
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, PartialEq, Eq)]
+pub struct DuplicateBookSummary {
+    pub id: Uuid,
+    pub catalog_number: i32,
+    pub title: String,
+    pub authors: Vec<String>,
+    pub isbn_13: Option<String>,
+    pub isbn_10: Option<String>,
+    pub publisher: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DuplicateGroup {
+    pub reason: String,
+    pub key: String,
+    pub books: Vec<DuplicateBookSummary>,
 }
 
 #[derive(Debug, Serialize, Deserialize, FromRow)]

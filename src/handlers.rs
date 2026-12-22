@@ -17,8 +17,9 @@ use crate::{
     integration,
     models::{
         AuthRequest, AuthResponse, BatchDeleteRequest, Book, BookFilterQuery, BookMetadataResponse,
-        CreateBookDto, CreateLibraryDto, ExportRequest, Library, LibraryMember, PaginatedBooks,
-        ShareLibraryDto, UpdateBookPartialDto, UpdateLibraryDto, UpdateUserDto, UserDto,
+        CreateBookDto, CreateLibraryDto, DuplicateGroup, ExportRequest, Library, LibraryMember,
+        PaginatedBooks, ShareLibraryDto, TransferLibraryDto, UpdateBookPartialDto,
+        UpdateLibraryDto, UpdateUserDto, UserDto,
     },
     repository,
 };
@@ -981,10 +982,19 @@ pub async fn create_library(
     claims: Claims,
     State(pool): State<PgPool>,
     Json(payload): Json<CreateLibraryDto>,
-) -> Result<Json<Library>, StatusCode> {
+) -> Result<Json<Library>, (StatusCode, String)> {
     match repository::create_library(&pool, payload, claims.sub).await {
         Ok(lib) => Ok(Json(lib)),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Err(repository::LibraryMutationError::BadRequest(msg)) => {
+            Err((StatusCode::BAD_REQUEST, msg))
+        }
+        Err(repository::LibraryMutationError::Conflict(msg)) => Err((StatusCode::CONFLICT, msg)),
+        Err(repository::LibraryMutationError::NotFound) => {
+            Err((StatusCode::NOT_FOUND, "Library not found".to_string()))
+        }
+        Err(repository::LibraryMutationError::Database(err)) => {
+            Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+        }
     }
 }
 
@@ -993,10 +1003,19 @@ pub async fn update_library(
     State(pool): State<PgPool>,
     Path(id): Path<Uuid>,
     Json(payload): Json<UpdateLibraryDto>,
-) -> Result<Json<Library>, StatusCode> {
+) -> Result<Json<Library>, (StatusCode, String)> {
     match repository::update_library(&pool, id, payload, claims.sub).await {
         Ok(lib) => Ok(Json(lib)),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Err(repository::LibraryMutationError::BadRequest(msg)) => {
+            Err((StatusCode::BAD_REQUEST, msg))
+        }
+        Err(repository::LibraryMutationError::Conflict(msg)) => Err((StatusCode::CONFLICT, msg)),
+        Err(repository::LibraryMutationError::NotFound) => {
+            Err((StatusCode::NOT_FOUND, "Library not found".to_string()))
+        }
+        Err(repository::LibraryMutationError::Database(err)) => {
+            Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+        }
     }
 }
 
@@ -1034,11 +1053,18 @@ pub async fn add_library_member(
     State(pool): State<PgPool>,
     Path(id): Path<Uuid>,
     Json(payload): Json<ShareLibraryDto>,
-) -> Result<Json<LibraryMember>, StatusCode> {
+) -> Result<Json<LibraryMember>, (StatusCode, String)> {
     match repository::add_library_member(&pool, id, payload, claims.sub).await {
         Ok(member) => Ok(Json(member)),
-        Err(sqlx::Error::RowNotFound) => Err(StatusCode::NOT_FOUND),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Err(repository::ShareLibraryError::BadRequest(msg)) => Err((StatusCode::BAD_REQUEST, msg)),
+        Err(repository::ShareLibraryError::Forbidden) => Err((
+            StatusCode::FORBIDDEN,
+            "Only the library owner can manage members".to_string(),
+        )),
+        Err(repository::ShareLibraryError::NotFound(msg)) => Err((StatusCode::NOT_FOUND, msg)),
+        Err(repository::ShareLibraryError::Database(err)) => {
+            Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+        }
     }
 }
 
@@ -1046,16 +1072,92 @@ pub async fn remove_library_member(
     claims: Claims,
     State(pool): State<PgPool>,
     Path((lib_id, user_id)): Path<(Uuid, Uuid)>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, (StatusCode, String)> {
     match repository::remove_library_member(&pool, lib_id, user_id, claims.sub).await {
         Ok(affected) => {
             if affected > 0 {
                 Ok(StatusCode::NO_CONTENT)
             } else {
-                Err(StatusCode::NOT_FOUND)
+                Err((
+                    StatusCode::NOT_FOUND,
+                    "Library member not found".to_string(),
+                ))
             }
         }
-        Err(sqlx::Error::RowNotFound) => Err(StatusCode::NOT_FOUND),
+        Err(repository::ShareLibraryError::BadRequest(msg)) => Err((StatusCode::BAD_REQUEST, msg)),
+        Err(repository::ShareLibraryError::Forbidden) => Err((
+            StatusCode::FORBIDDEN,
+            "Not allowed to remove this member".to_string(),
+        )),
+        Err(repository::ShareLibraryError::NotFound(msg)) => Err((StatusCode::NOT_FOUND, msg)),
+        Err(repository::ShareLibraryError::Database(err)) => {
+            Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+        }
+    }
+}
+
+pub async fn leave_library(
+    claims: Claims,
+    State(pool): State<PgPool>,
+    Path(lib_id): Path<Uuid>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    match repository::remove_library_member(&pool, lib_id, claims.sub, claims.sub).await {
+        Ok(affected) => {
+            if affected > 0 {
+                Ok(StatusCode::NO_CONTENT)
+            } else {
+                Err((
+                    StatusCode::NOT_FOUND,
+                    "Library membership not found".to_string(),
+                ))
+            }
+        }
+        Err(repository::ShareLibraryError::BadRequest(msg)) => Err((StatusCode::BAD_REQUEST, msg)),
+        Err(repository::ShareLibraryError::Forbidden) => Err((
+            StatusCode::FORBIDDEN,
+            "Not allowed to leave this library".to_string(),
+        )),
+        Err(repository::ShareLibraryError::NotFound(msg)) => Err((StatusCode::NOT_FOUND, msg)),
+        Err(repository::ShareLibraryError::Database(err)) => {
+            Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+        }
+    }
+}
+
+pub async fn transfer_library(
+    claims: Claims,
+    State(pool): State<PgPool>,
+    Path(id): Path<Uuid>,
+    Json(payload): Json<TransferLibraryDto>,
+) -> Result<Json<Library>, (StatusCode, String)> {
+    match repository::transfer_library_ownership(&pool, id, payload, claims.sub).await {
+        Ok(lib) => Ok(Json(lib)),
+        Err(repository::TransferLibraryError::BadRequest(msg)) => {
+            Err((StatusCode::BAD_REQUEST, msg))
+        }
+        Err(repository::TransferLibraryError::Unauthorized) => {
+            Err((StatusCode::UNAUTHORIZED, "Invalid password".to_string()))
+        }
+        Err(repository::TransferLibraryError::Forbidden) => Err((
+            StatusCode::FORBIDDEN,
+            "Only the library owner can transfer ownership".to_string(),
+        )),
+        Err(repository::TransferLibraryError::NotFound(msg)) => Err((StatusCode::NOT_FOUND, msg)),
+        Err(repository::TransferLibraryError::Conflict(msg)) => Err((StatusCode::CONFLICT, msg)),
+        Err(repository::TransferLibraryError::Database(err)) => {
+            Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+        }
+    }
+}
+
+pub async fn get_library_duplicates(
+    claims: Claims,
+    State(pool): State<PgPool>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<DuplicateGroup>>, StatusCode> {
+    match repository::find_library_duplicates(&pool, id, claims.sub).await {
+        Ok(groups) => Ok(Json(groups)),
+        Err(sqlx::Error::RowNotFound) => Err(StatusCode::FORBIDDEN),
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
