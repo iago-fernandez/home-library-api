@@ -14,6 +14,7 @@ pub struct AuthRequest {
 pub struct AuthResponse {
     pub token: String,
     pub user: UserDto,
+    pub preferences: serde_json::Value,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow)]

@@ -35,9 +35,20 @@ pub fn verify_password(hash: &str, password: &str) -> bool {
         .is_ok()
 }
 
-pub fn create_jwt(user_id: Uuid) -> Result<String, jsonwebtoken::errors::Error> {
+pub fn require_jwt_secret() -> Result<String, &'static str> {
     let secret = env::var("JWT_SECRET")
-        .unwrap_or_else(|_| "fallback_secret_change_in_production".to_string());
+        .map_err(|_| "JWT_SECRET environment variable must be set and non-empty")?;
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return Err("JWT_SECRET environment variable must be set and non-empty");
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn create_jwt_with_secret(
+    user_id: Uuid,
+    secret: &str,
+) -> Result<String, jsonwebtoken::errors::Error> {
     let expiration = chrono::Utc::now()
         .checked_add_signed(chrono::Duration::days(365))
         .expect("Valid timestamp")
@@ -53,6 +64,23 @@ pub fn create_jwt(user_id: Uuid) -> Result<String, jsonwebtoken::errors::Error> 
         &claims,
         &EncodingKey::from_secret(secret.as_bytes()),
     )
+}
+
+pub fn decode_jwt_with_secret(
+    token: &str,
+    secret: &str,
+) -> Result<Claims, jsonwebtoken::errors::Error> {
+    let token_data = decode::<Claims>(
+        token,
+        &DecodingKey::from_secret(secret.as_bytes()),
+        &Validation::default(),
+    )?;
+    Ok(token_data.claims)
+}
+
+pub fn create_jwt(user_id: Uuid) -> Result<String, String> {
+    let secret = require_jwt_secret().map_err(|err| err.to_string())?;
+    create_jwt_with_secret(user_id, &secret).map_err(|err| err.to_string())
 }
 
 impl<S> FromRequestParts<S> for Claims
@@ -73,16 +101,37 @@ where
             StatusCode::UNAUTHORIZED,
             "Missing or invalid Authorization header",
         ))?;
-        let secret = env::var("JWT_SECRET")
-            .unwrap_or_else(|_| "fallback_secret_change_in_production".to_string());
+        let secret = require_jwt_secret().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Server authentication configuration error",
+            )
+        })?;
 
-        let token_data = decode::<Claims>(
-            token,
-            &DecodingKey::from_secret(secret.as_bytes()),
-            &Validation::default(),
-        )
-        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or expired token"))?;
+        let claims = decode_jwt_with_secret(token, &secret)
+            .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or expired token"))?;
 
-        Ok(token_data.claims)
+        Ok(claims)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_hash_round_trip() {
+        let hash = hash_password("strong-passphrase").unwrap();
+        assert!(verify_password(&hash, "strong-passphrase"));
+        assert!(!verify_password(&hash, "wrong-passphrase"));
+    }
+
+    #[test]
+    fn jwt_sign_and_verify_with_explicit_secret() {
+        let user_id = Uuid::new_v4();
+        let token = create_jwt_with_secret(user_id, "test-secret-value-at-least-32-chars").unwrap();
+        let claims = decode_jwt_with_secret(&token, "test-secret-value-at-least-32-chars").unwrap();
+        assert_eq!(claims.sub, user_id);
+        assert!(decode_jwt_with_secret(&token, "different-secret-value").is_err());
     }
 }

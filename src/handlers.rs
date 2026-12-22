@@ -110,11 +110,33 @@ impl genpdf::elements::CellDecorator for CleanTableDecorator {
     }
 }
 
+const MAX_PREFERENCES_BYTES: usize = 65_536;
+
+fn validate_preferences_payload(value: &serde_json::Value) -> Result<(), (StatusCode, String)> {
+    if !value.is_object() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Preferences payload must be a JSON object".to_string(),
+        ));
+    }
+    let byte_len = serde_json::to_vec(value)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid JSON payload".to_string()))?
+        .len();
+    if byte_len > MAX_PREFERENCES_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Preferences payload exceeds 64KB limit".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(FromRow)]
 struct UserAuthRecord {
     id: Uuid,
     username: String,
     password_hash: String,
+    preferences: serde_json::Value,
 }
 
 pub async fn login(
@@ -122,7 +144,7 @@ pub async fn login(
     Json(payload): Json<AuthRequest>,
 ) -> Result<Json<AuthResponse>, (StatusCode, String)> {
     let record = sqlx::query_as::<_, UserAuthRecord>(
-        "SELECT id, username, password_hash FROM users WHERE username = $1",
+        "SELECT id, username, password_hash, preferences FROM users WHERE LOWER(BTRIM(username)) = LOWER(BTRIM($1))",
     )
     .bind(&payload.username)
     .fetch_optional(&pool)
@@ -144,6 +166,7 @@ pub async fn login(
                 id: user.id,
                 username: user.username,
             },
+            preferences: user.preferences,
         }));
     }
 
@@ -155,14 +178,24 @@ pub async fn update_profile(
     State(pool): State<PgPool>,
     Json(payload): Json<UpdateUserDto>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    if payload.username.is_none() && payload.password.is_none() {
+    let trimmed_username = payload.username.as_deref().map(str::trim);
+    if let Some(username) = trimmed_username
+        && username.is_empty()
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Username cannot be empty".to_string(),
+        ));
+    }
+
+    if trimmed_username.is_none() && payload.password.is_none() {
         return Ok(StatusCode::NO_CONTENT);
     }
 
     let mut query = sqlx::QueryBuilder::new("UPDATE users SET ");
     let mut has_fields = false;
 
-    if let Some(ref username) = payload.username {
+    if let Some(username) = trimmed_username {
         query.push("username = ").push_bind(username);
         has_fields = true;
     }
@@ -182,17 +215,172 @@ pub async fn update_profile(
 
     query.push(" WHERE id = ").push_bind(claims.sub);
 
-    let result = query
-        .build()
-        .execute(&pool)
-        .await
-        .map_err(|_| (StatusCode::CONFLICT, "Username likely in use".to_string()))?;
+    let result = query.build().execute(&pool).await.map_err(|error| {
+        if let sqlx::Error::Database(ref db_err) = error
+            && db_err.code().as_deref() == Some("23505")
+        {
+            return (StatusCode::CONFLICT, "Username already in use".to_string());
+        }
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Database error: {}", error),
+        )
+    })?;
 
     if result.rows_affected() > 0 {
         Ok(StatusCode::OK)
     } else {
         Err((StatusCode::NOT_FOUND, "User not found".to_string()))
     }
+}
+
+pub async fn get_user_preferences(
+    claims: Claims,
+    State(pool): State<PgPool>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let preferences: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT preferences FROM users WHERE id = $1")
+            .bind(claims.sub)
+            .fetch_optional(&pool)
+            .await
+            .map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Database error: {}", error),
+                )
+            })?;
+
+    match preferences {
+        Some(value) => Ok(Json(value)),
+        None => Err((StatusCode::NOT_FOUND, "User not found".to_string())),
+    }
+}
+
+fn merge_preferences(existing: serde_json::Value, patch: serde_json::Value) -> serde_json::Value {
+    let mut base = match existing {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+
+    let serde_json::Value::Object(patch_map) = patch else {
+        return serde_json::Value::Object(base);
+    };
+
+    for (key, value) in patch_map {
+        if key == "devices"
+            && let serde_json::Value::Object(incoming_devices) = value
+        {
+            let existing_devices = base
+                .entry(key)
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            if let serde_json::Value::Object(devices_map) = existing_devices {
+                for (device_key, device_value) in incoming_devices {
+                    if let serde_json::Value::Object(incoming_prefs) = device_value {
+                        let target = devices_map
+                            .entry(device_key)
+                            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                        if let serde_json::Value::Object(target_map) = target {
+                            for (pref_key, pref_value) in incoming_prefs {
+                                target_map.insert(pref_key, pref_value);
+                            }
+                        } else {
+                            *target = serde_json::Value::Object(incoming_prefs);
+                        }
+                    } else {
+                        devices_map.insert(device_key, device_value);
+                    }
+                }
+            } else {
+                *existing_devices = serde_json::Value::Object(incoming_devices);
+            }
+        } else {
+            base.insert(key, value);
+        }
+    }
+
+    serde_json::Value::Object(base)
+}
+
+pub async fn update_user_preferences(
+    claims: Claims,
+    State(pool): State<PgPool>,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    validate_preferences_payload(&payload)?;
+
+    let updated: Option<serde_json::Value> =
+        sqlx::query_scalar("UPDATE users SET preferences = $1 WHERE id = $2 RETURNING preferences")
+            .bind(&payload)
+            .bind(claims.sub)
+            .fetch_optional(&pool)
+            .await
+            .map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Database error: {}", error),
+                )
+            })?;
+
+    match updated {
+        Some(value) => Ok(Json(value)),
+        None => Err((StatusCode::NOT_FOUND, "User not found".to_string())),
+    }
+}
+
+pub async fn patch_user_preferences(
+    claims: Claims,
+    State(pool): State<PgPool>,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    validate_preferences_payload(&payload)?;
+
+    let mut tx = pool.begin().await.map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Database error: {}", error),
+        )
+    })?;
+
+    let existing: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT preferences FROM users WHERE id = $1 FOR UPDATE")
+            .bind(claims.sub)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Database error: {}", error),
+                )
+            })?;
+
+    let Some(existing_value) = existing else {
+        return Err((StatusCode::NOT_FOUND, "User not found".to_string()));
+    };
+
+    let merged = merge_preferences(existing_value, payload);
+    validate_preferences_payload(&merged)?;
+
+    let updated: serde_json::Value =
+        sqlx::query_scalar("UPDATE users SET preferences = $1 WHERE id = $2 RETURNING preferences")
+            .bind(&merged)
+            .bind(claims.sub)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Database error: {}", error),
+                )
+            })?;
+
+    tx.commit().await.map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Database error: {}", error),
+        )
+    })?;
+
+    Ok(Json(updated))
 }
 
 #[derive(Deserialize, Default)]
@@ -869,5 +1057,99 @@ pub async fn remove_library_member(
         }
         Err(sqlx::Error::RowNotFound) => Err(StatusCode::NOT_FOUND),
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preferences_validation_accepts_object_and_rejects_invalid_payloads() {
+        let valid = serde_json::json!({ "locale": "es", "theme": "sky" });
+        assert!(validate_preferences_payload(&valid).is_ok());
+
+        let array_payload = serde_json::json!(["es"]);
+        assert_eq!(
+            validate_preferences_payload(&array_payload).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let primitive_payload = serde_json::json!("es");
+        assert_eq!(
+            validate_preferences_payload(&primitive_payload)
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let oversized = serde_json::json!({ "blob": "a".repeat(MAX_PREFERENCES_BYTES + 10) });
+        assert_eq!(
+            validate_preferences_payload(&oversized).unwrap_err().0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
+
+    #[test]
+    fn merge_preferences_preserves_top_level_and_device_buckets() {
+        let initial = serde_json::json!({
+            "locale": "es",
+            "theme": "sky",
+            "devices": {
+                "desktop": {
+                    "zoom_level": 100,
+                    "column_sizes": { "title": 280, "authors": 180 }
+                },
+                "mobile": {
+                    "zoom_level": 95,
+                    "active_view": "table"
+                }
+            }
+        });
+
+        let patch_top = merge_preferences(
+            initial,
+            serde_json::json!({ "sort_by": "title", "sort_order": "asc" }),
+        );
+        assert_eq!(patch_top["locale"], "es");
+        assert_eq!(patch_top["sort_by"], "title");
+        assert_eq!(patch_top["devices"]["mobile"]["zoom_level"], 95);
+
+        let patch_mobile = merge_preferences(
+            patch_top,
+            serde_json::json!({
+                "devices": {
+                    "mobile": { "active_view": "mosaic" }
+                }
+            }),
+        );
+        assert_eq!(patch_mobile["devices"]["mobile"]["zoom_level"], 95);
+        assert_eq!(patch_mobile["devices"]["mobile"]["active_view"], "mosaic");
+        assert_eq!(patch_mobile["devices"]["desktop"]["zoom_level"], 100);
+        assert_eq!(
+            patch_mobile["devices"]["desktop"]["column_sizes"]["title"],
+            280
+        );
+
+        let reset_desktop_widths = merge_preferences(
+            patch_mobile,
+            serde_json::json!({
+                "devices": {
+                    "desktop": { "column_sizes": {} }
+                }
+            }),
+        );
+        assert_eq!(
+            reset_desktop_widths["devices"]["desktop"]["column_sizes"],
+            serde_json::json!({})
+        );
+        assert_eq!(
+            reset_desktop_widths["devices"]["desktop"]["zoom_level"],
+            100
+        );
+        assert_eq!(
+            reset_desktop_widths["devices"]["mobile"]["active_view"],
+            "mosaic"
+        );
     }
 }

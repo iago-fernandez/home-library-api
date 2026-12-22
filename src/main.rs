@@ -49,7 +49,11 @@ async fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() > 1 {
         if args[1] == "create-user" && args.len() == 4 {
-            let username = &args[2];
+            let username = args[2].trim();
+            if username.is_empty() {
+                eprintln!("Username cannot be empty");
+                std::process::exit(1);
+            }
             let password = &args[3];
             let hash = auth::hash_password(password).expect("Hashing failed");
             let user_id: uuid::Uuid = sqlx::query_scalar(
@@ -73,15 +77,21 @@ async fn main() {
             );
             return;
         } else if args[1] == "update-password" && args.len() == 4 {
-            let username = &args[2];
+            let username = args[2].trim();
+            if username.is_empty() {
+                eprintln!("Username cannot be empty");
+                std::process::exit(1);
+            }
             let password = &args[3];
             let hash = auth::hash_password(password).expect("Hashing failed");
-            let rows = sqlx::query("UPDATE users SET password_hash = $1 WHERE username = $2")
-                .bind(&hash)
-                .bind(username)
-                .execute(&pool)
-                .await
-                .expect("Database error");
+            let rows = sqlx::query(
+                "UPDATE users SET password_hash = $1 WHERE LOWER(BTRIM(username)) = LOWER(BTRIM($2))",
+            )
+            .bind(&hash)
+            .bind(username)
+            .execute(&pool)
+            .await
+            .expect("Database error");
             if rows.rows_affected() > 0 {
                 println!("Password updated for user '{}'", username);
             } else {
@@ -95,6 +105,8 @@ async fn main() {
             return;
         }
     }
+
+    auth::require_jwt_secret().expect("JWT_SECRET must be set and non-empty");
 
     tokio::fs::create_dir_all("uploads").await.unwrap();
 
@@ -111,6 +123,12 @@ async fn main() {
         .route("/auth/login", post(handlers::login))
         .route("/api/users", get(handlers::list_users))
         .route("/api/users/me", put(handlers::update_profile))
+        .route(
+            "/api/users/me/preferences",
+            get(handlers::get_user_preferences)
+                .put(handlers::update_user_preferences)
+                .patch(handlers::patch_user_preferences),
+        )
         .route(
             "/api/books",
             get(handlers::get_all_books).post(handlers::create_book),
