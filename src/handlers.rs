@@ -188,6 +188,12 @@ pub async fn update_profile(
             "Username cannot be empty".to_string(),
         ));
     }
+    if payload.password.as_deref() == Some("") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Password cannot be empty".to_string(),
+        ));
+    }
 
     if trimmed_username.is_none() && payload.password.is_none() {
         return Ok(StatusCode::NO_CONTENT);
@@ -418,6 +424,52 @@ pub async fn get_all_books(
     }
 }
 
+fn map_book_mutation_error(error: repository::BookMutationError) -> (StatusCode, String) {
+    match error {
+        repository::BookMutationError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
+        repository::BookMutationError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg),
+        repository::BookMutationError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
+        repository::BookMutationError::Database(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Database error: {}", err),
+        ),
+    }
+}
+
+fn escape_xml_text(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn sanitize_xml_tag(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut last_was_underscore = false;
+    for c in label.chars() {
+        if c.is_ascii_alphanumeric() || c == '-' {
+            out.push(c.to_ascii_lowercase());
+            last_was_underscore = false;
+        } else if !last_was_underscore {
+            out.push('_');
+            last_was_underscore = true;
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        "field".to_string()
+    } else if trimmed
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic())
+    {
+        trimmed.to_string()
+    } else {
+        format!("field_{trimmed}")
+    }
+}
+
 pub async fn create_book(
     claims: Claims,
     State(pool): State<PgPool>,
@@ -425,19 +477,16 @@ pub async fn create_book(
 ) -> Result<(StatusCode, Json<Book>), (StatusCode, String)> {
     match repository::create_book(&pool, payload, claims.sub).await {
         Ok(book) => Ok((StatusCode::CREATED, Json(book))),
-        Err(error) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to create book: {}", error),
-        )),
+        Err(error) => Err(map_book_mutation_error(error)),
     }
 }
 
 pub async fn delete_book(
-    _claims: Claims,
+    claims: Claims,
     State(pool): State<PgPool>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    match repository::delete_book(&pool, id).await {
+    match repository::delete_book(&pool, id, claims.sub).await {
         Ok(rows_affected) => {
             if rows_affected > 0 {
                 Ok(StatusCode::NO_CONTENT)
@@ -445,10 +494,7 @@ pub async fn delete_book(
                 Err((StatusCode::NOT_FOUND, "Book not found".to_string()))
             }
         }
-        Err(error) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to delete book: {}", error),
-        )),
+        Err(error) => Err(map_book_mutation_error(error)),
     }
 }
 
@@ -459,12 +505,8 @@ pub async fn update_book(
     Json(payload): Json<CreateBookDto>,
 ) -> Result<Json<Book>, (StatusCode, String)> {
     match repository::update_book(&pool, id, payload, claims.sub).await {
-        Ok(Some(book)) => Ok(Json(book)),
-        Ok(None) => Err((StatusCode::NOT_FOUND, "Book not found".to_string())),
-        Err(error) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to update book: {}", error),
-        )),
+        Ok(book) => Ok(Json(book)),
+        Err(error) => Err(map_book_mutation_error(error)),
     }
 }
 
@@ -546,11 +588,11 @@ pub async fn get_autocomplete(
 }
 
 pub async fn delete_books_batch(
-    _claims: Claims,
+    claims: Claims,
     State(pool): State<PgPool>,
     Json(payload): Json<BatchDeleteRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    match repository::delete_books_batch(&pool, payload.ids).await {
+    match repository::delete_books_batch(&pool, payload.ids, claims.sub).await {
         Ok(rows_affected) => {
             if rows_affected > 0 {
                 Ok(StatusCode::NO_CONTENT)
@@ -558,10 +600,7 @@ pub async fn delete_books_batch(
                 Err((StatusCode::NOT_FOUND, "No books found".to_string()))
             }
         }
-        Err(error) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to delete batch: {}", error),
-        )),
+        Err(error) => Err(map_book_mutation_error(error)),
     }
 }
 
@@ -790,18 +829,14 @@ pub async fn export_xml(
                     }
                     _ => "".to_string(),
                 };
-                let safe_val = cell_val
-                    .replace("<", "&lt;")
-                    .replace(">", "&gt;")
-                    .replace("&", "&amp;");
+                let safe_val = escape_xml_text(&cell_val);
                 let label = payload
                     .column_labels
                     .as_ref()
                     .and_then(|m| m.get(col))
                     .cloned()
                     .unwrap_or_else(|| col.clone());
-                // XML tags can't have spaces, so replace spaces with underscores if using labels
-                let tag_name = label.replace(" ", "_").to_lowercase();
+                let tag_name = sanitize_xml_tag(&label);
                 xml_data.push_str(&format!("    <{}>{}</{}>\n", tag_name, safe_val, tag_name));
             }
             xml_data.push_str("  </book>\n");
@@ -959,12 +994,8 @@ pub async fn patch_book(
     Json(payload): Json<UpdateBookPartialDto>,
 ) -> Result<Json<Book>, (StatusCode, String)> {
     match repository::patch_book(&pool, id, payload, claims.sub).await {
-        Ok(Some(book)) => Ok(Json(book)),
-        Ok(None) => Err((StatusCode::NOT_FOUND, "Book not found".to_string())),
-        Err(error) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to patch book: {}", error),
-        )),
+        Ok(book) => Ok(Json(book)),
+        Err(error) => Err(map_book_mutation_error(error)),
     }
 }
 
@@ -1253,5 +1284,24 @@ mod tests {
             reset_desktop_widths["devices"]["mobile"]["active_view"],
             "mosaic"
         );
+    }
+
+    #[test]
+    fn escapes_xml_text_without_double_escaping() {
+        let escaped = escape_xml_text("A & B <tag> \"quote\" 'single'");
+        assert_eq!(
+            escaped,
+            "A &amp; B &lt;tag&gt; &quot;quote&quot; &apos;single&apos;"
+        );
+    }
+
+    #[test]
+    fn sanitizes_xml_tags_to_valid_lowercase_names() {
+        assert_eq!(sanitize_xml_tag("Publish Date"), "publish_date");
+        assert_eq!(sanitize_xml_tag("Edición / Año"), "edici_n_a_o");
+        assert_eq!(sanitize_xml_tag("1st Edition"), "field_1st_edition");
+        assert_eq!(sanitize_xml_tag("A & B"), "a_b");
+        assert_eq!(sanitize_xml_tag("   "), "field");
+        assert_eq!(sanitize_xml_tag("-leading-dash"), "field_-leading-dash");
     }
 }
