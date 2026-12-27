@@ -8,7 +8,9 @@ RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS builder
 COPY --from=planner /usr/src/app/recipe.json recipe.json
-RUN cargo chef cook --release --recipe-path recipe.json
+RUN cargo chef cook --release --no-build --recipe-path recipe.json && \
+    printf '\n[lints.cargo]\nunused_dependencies = "allow"\n' >> Cargo.toml && \
+    cargo build --release --locked
 
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src

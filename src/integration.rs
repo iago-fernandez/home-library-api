@@ -1,6 +1,7 @@
 use crate::metadata_utils::{
-    clean_identifier, expand_isbn_variants, is_issn, is_valid_isbn10, is_valid_isbn13,
-    merge_metadata, parse_dimensions_cm, parse_weight_grams,
+    clean_description, clean_identifier, deduplicate_cover_urls, description_matches_language,
+    expand_isbn_variants, is_issn, is_valid_isbn10, is_valid_isbn13, merge_metadata,
+    merge_person_lists, parse_dimensions_cm, parse_weight_grams, texts_equivalent,
 };
 use crate::models::BookMetadataResponse;
 use serde_json::Value;
@@ -277,7 +278,7 @@ async fn fetch_google_books_single(
     let description = vol_info
         .get("description")
         .and_then(|d| d.as_str())
-        .map(String::from);
+        .and_then(clean_description);
 
     let mut cover_candidates = Vec::new();
     if let Some(imgs) = vol_info.get("imageLinks") {
@@ -290,6 +291,7 @@ async fn fetch_google_books_single(
         ] {
             if let Some(url) = imgs.get(size_key).and_then(|u| u.as_str()) {
                 cover_candidates.push(clean_google_cover_url(url));
+                break;
             }
         }
     }
@@ -439,7 +441,7 @@ fn parse_openlibrary_edition_and_work(
 
     let title = edition_title.clone().or_else(|| work_title.clone());
     let original_title = match (&edition_title, &work_title) {
-        (Some(ed), Some(wk)) if !ed.eq_ignore_ascii_case(wk) => Some(wk.clone()),
+        (Some(ed), Some(wk)) if !texts_equivalent(ed, wk) => Some(wk.clone()),
         _ => None,
     };
 
@@ -497,7 +499,8 @@ fn parse_openlibrary_edition_and_work(
     };
 
     let description = extract_openlibrary_description(edition.get("description"))
-        .or_else(|| work.and_then(|w| extract_openlibrary_description(w.get("description"))));
+        .or_else(|| work.and_then(|w| extract_openlibrary_description(w.get("description"))))
+        .and_then(|text| clean_description(&text));
 
     let languages_list: Vec<String> = edition
         .get("languages")
@@ -515,8 +518,19 @@ fn parse_openlibrary_edition_and_work(
 
     let mut covers = extract_openlibrary_cover_urls(edition.get("covers"));
     if let Some(w) = work {
-        covers.extend(extract_openlibrary_cover_urls(w.get("covers")));
+        let work_covers = extract_openlibrary_cover_urls(w.get("covers"));
+        let mut added = 0;
+        for url in work_covers {
+            if !covers.contains(&url) {
+                covers.push(url);
+                added += 1;
+                if added >= 3 {
+                    break;
+                }
+            }
+        }
     }
+    let covers = deduplicate_cover_urls(covers);
     let cover_url = covers.first().cloned();
     let cover_candidates = if covers.is_empty() {
         None
@@ -654,6 +668,7 @@ async fn fetch_openlibrary_books_api(
         for size_key in ["large", "medium", "small"] {
             if let Some(url) = covers.get(size_key).and_then(|u| u.as_str()) {
                 cover_candidates.push(url.to_string());
+                break;
             }
         }
     }
@@ -1759,6 +1774,45 @@ async fn fetch_bne_metadata(
     Ok(None)
 }
 
+fn sanitize_metadata_item(
+    mut meta: BookMetadataResponse,
+    preferred_lang: Option<&str>,
+) -> BookMetadataResponse {
+    meta.authors = merge_person_lists(meta.authors, None);
+    meta.translators = merge_person_lists(meta.translators, None);
+
+    meta.description = meta.description.as_deref().and_then(clean_description);
+    if let Some(lang) = preferred_lang
+        && let Some(ref desc) = meta.description
+        && !description_matches_language(desc, lang)
+    {
+        meta.description = None;
+    }
+
+    let mut raw_covers = Vec::new();
+    if let Some(url) = meta.cover_url {
+        raw_covers.push(url);
+    }
+    if let Some(list) = meta.cover_candidates {
+        raw_covers.extend(list);
+    }
+    let deduped = deduplicate_cover_urls(raw_covers);
+    meta.cover_url = deduped.first().cloned();
+    meta.cover_candidates = if deduped.is_empty() {
+        None
+    } else {
+        Some(deduped)
+    };
+
+    if let (Some(title), Some(orig)) = (&meta.title, &meta.original_title)
+        && texts_equivalent(title, orig)
+    {
+        meta.original_title = None;
+    }
+
+    meta
+}
+
 fn merge_ordered_results(
     results: Vec<BookMetadataResponse>,
     preferred_lang: Option<&str>,
@@ -1767,12 +1821,13 @@ fn merge_ordered_results(
     let mut others = Vec::new();
 
     for item in results {
+        let sanitized = sanitize_metadata_item(item, preferred_lang);
         if let Some(lang) = preferred_lang
-            && language_matches(lang, item.languages.as_deref())
+            && language_matches(lang, sanitized.languages.as_deref())
         {
-            matching.push(item);
+            matching.push(sanitized);
         } else {
-            others.push(item);
+            others.push(sanitized);
         }
     }
 
@@ -1782,38 +1837,59 @@ fn merge_ordered_results(
     ordered.into_iter().reduce(merge_metadata)
 }
 
-fn parse_openlibrary_search_covers(raw: &Value) -> Vec<String> {
-    let mut urls = Vec::new();
+fn parse_openlibrary_search_covers(raw: &Value, preferred_lang: Option<&str>) -> Vec<String> {
+    let mut preferred_ids = Vec::new();
+    let mut fallback_ids = Vec::new();
     let mut seen_ids = HashSet::new();
 
     if let Some(docs) = raw.get("docs").and_then(|d| d.as_array()) {
         for doc in docs {
-            if let Some(cover_i) = doc.get("cover_i").and_then(|c| c.as_i64())
-                && cover_i > 0
-                && seen_ids.insert(cover_i)
+            let Some(cover_i) = doc.get("cover_i").and_then(|c| c.as_i64()) else {
+                continue;
+            };
+            if cover_i <= 0 || !seen_ids.insert(cover_i) {
+                continue;
+            }
+
+            let doc_langs: Vec<String> = doc
+                .get("language")
+                .and_then(|l| l.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+
+            if let Some(lang) = preferred_lang
+                && language_matches(lang, Some(&doc_langs))
             {
-                urls.push(format!(
-                    "https://covers.openlibrary.org/b/id/{cover_i}-L.jpg"
-                ));
-                if urls.len() >= 4 {
-                    break;
-                }
+                preferred_ids.push(cover_i);
+            } else {
+                fallback_ids.push(cover_i);
             }
         }
     }
 
-    urls
+    preferred_ids.extend(fallback_ids);
+    preferred_ids
+        .into_iter()
+        .take(4)
+        .map(|id| format!("https://covers.openlibrary.org/b/id/{id}-L.jpg"))
+        .collect()
 }
 
-async fn fetch_openlibrary_cover_fallback(title: &str, author: Option<&str>) -> Vec<String> {
+async fn fetch_openlibrary_cover_fallback(
+    title: &str,
+    author: Option<&str>,
+    preferred_lang: Option<&str>,
+) -> Vec<String> {
     let mut params = vec![("title", title)];
     if let Some(a) = author
         && !a.trim().is_empty()
     {
         params.push(("author", a));
     }
-    params.push(("limit", "4"));
-    params.push(("fields", "cover_i"));
+    params.push(("limit", "8"));
+    params.push(("fields", "cover_i,language"));
 
     let url = build_query_url("https://openlibrary.org/search.json", &params);
     let Ok(response) = http_client().get(&url).send().await else {
@@ -1825,7 +1901,7 @@ async fn fetch_openlibrary_cover_fallback(title: &str, author: Option<&str>) -> 
     let Ok(raw) = response.json::<Value>().await else {
         return Vec::new();
     };
-    parse_openlibrary_search_covers(&raw)
+    parse_openlibrary_search_covers(&raw, preferred_lang)
 }
 
 pub async fn fetch_metadata(
@@ -1937,15 +2013,13 @@ pub async fn fetch_metadata(
 
     if enabled.contains(&MetadataSource::OpenLibrary) && final_meta.cover_url.is_none() {
         let mut candidate_titles = Vec::new();
-        if let Some(ref orig) = final_meta.original_title {
-            candidate_titles.push(orig.clone());
-        }
-        if let Some(ref title) = final_meta.title
-            && !candidate_titles
-                .iter()
-                .any(|t| t.eq_ignore_ascii_case(title))
-        {
+        if let Some(ref title) = final_meta.title {
             candidate_titles.push(title.clone());
+        }
+        if let Some(ref orig) = final_meta.original_title
+            && !candidate_titles.iter().any(|t| texts_equivalent(t, orig))
+        {
+            candidate_titles.push(orig.clone());
         }
 
         let first_author = final_meta
@@ -1955,7 +2029,12 @@ pub async fn fetch_metadata(
             .map(String::as_str);
 
         for candidate_title in &candidate_titles {
-            let covers = fetch_openlibrary_cover_fallback(candidate_title, first_author).await;
+            let covers = fetch_openlibrary_cover_fallback(
+                candidate_title,
+                first_author,
+                preferred_lang.as_deref(),
+            )
+            .await;
             if !covers.is_empty() {
                 final_meta.cover_url = covers.first().cloned();
                 final_meta.cover_candidates = Some(covers);
@@ -1964,8 +2043,15 @@ pub async fn fetch_metadata(
         }
     }
 
-    if let Some(ref mut covers) = final_meta.cover_candidates {
-        covers.truncate(8);
+    if let Some(covers) = final_meta.cover_candidates.take() {
+        let mut deduped = deduplicate_cover_urls(covers);
+        deduped.truncate(8);
+        final_meta.cover_url = deduped.first().cloned();
+        final_meta.cover_candidates = if deduped.is_empty() {
+            None
+        } else {
+            Some(deduped)
+        };
     }
 
     if final_meta.title.is_some() || final_meta.cover_url.is_some() {
@@ -2684,7 +2770,7 @@ mod tests {
             ]
         });
 
-        let urls = parse_openlibrary_search_covers(&payload);
+        let urls = parse_openlibrary_search_covers(&payload, None);
         assert_eq!(
             urls,
             vec![
@@ -2693,6 +2779,75 @@ mod tests {
                 "https://covers.openlibrary.org/b/id/8900233-L.jpg",
                 "https://covers.openlibrary.org/b/id/15239906-L.jpg"
             ]
+        );
+    }
+
+    #[test]
+    fn prioritizes_localized_fallback_covers() {
+        let payload = json!({
+            "docs": [
+                { "cover_i": 1001, "language": ["eng"] },
+                { "cover_i": 2002, "language": ["fre"] },
+                { "cover_i": 3003, "language": ["spa"] },
+                { "cover_i": 4004, "language": ["eng", "spa"] }
+            ]
+        });
+
+        let urls = parse_openlibrary_search_covers(&payload, Some("es"));
+        assert_eq!(
+            urls,
+            vec![
+                "https://covers.openlibrary.org/b/id/3003-L.jpg",
+                "https://covers.openlibrary.org/b/id/4004-L.jpg",
+                "https://covers.openlibrary.org/b/id/1001-L.jpg",
+                "https://covers.openlibrary.org/b/id/2002-L.jpg"
+            ]
+        );
+    }
+
+    #[test]
+    fn drops_wrong_language_description_and_deduplicates_single_provider_authors() {
+        let english_work = BookMetadataResponse {
+            title: Some("La especie elegida".to_string()),
+            original_title: Some("la especie elegida".to_string()),
+            authors: Some(vec![
+                "Jose Rodríguez".to_string(),
+                "Jose Rodríguez López".to_string(),
+            ]),
+            languages: Some(vec!["spa".to_string()]),
+            description: Some(
+                "This book tells the story of human evolution and the long journey through the history of our species."
+                    .to_string(),
+            ),
+            sources: Some(vec!["open_library".to_string()]),
+            ..Default::default()
+        };
+
+        let spanish_desc = BookMetadataResponse {
+            title: Some("La especie elegida".to_string()),
+            languages: Some(vec!["es".to_string()]),
+            description: Some(
+                "Este libro cuenta la historia de la evolución humana y el largo viaje desde nuestros orígenes hasta el mundo actual."
+                    .to_string(),
+            ),
+            sources: Some(vec!["google_books".to_string()]),
+            ..Default::default()
+        };
+
+        let single = merge_ordered_results(vec![english_work.clone()], Some("es")).unwrap();
+        assert_eq!(single.description, None);
+        assert_eq!(single.original_title, None);
+        assert_eq!(
+            single.authors,
+            Some(vec!["Jose Rodríguez López".to_string()])
+        );
+
+        let combined = merge_ordered_results(vec![english_work, spanish_desc], Some("es")).unwrap();
+        assert!(
+            combined
+                .description
+                .as_deref()
+                .is_some_and(|d| d.starts_with("Este libro cuenta"))
         );
     }
 }
