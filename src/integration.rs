@@ -2850,4 +2850,41 @@ mod tests {
                 .is_some_and(|d| d.starts_with("Este libro cuenta"))
         );
     }
+
+    #[test]
+    fn discards_mixed_language_description_and_prefers_clean_provider() {
+        let mixed_provider = BookMetadataResponse {
+            title: Some("Don Quijote de la Mancha".to_string()),
+            languages: Some(vec!["spa".to_string()]),
+            description: Some(
+                "Presents the classic Spanish tale of chivalry and abiding optimism, depicting the exploits of a knight who attempts to bring justice and truth to the world, accompanied by essays, notes, and a study of Cervantes's language. \"Esta edición reproduce el texto crítico y las notas de Francisco Rico.\""
+                    .to_string(),
+            ),
+            sources: Some(vec!["open_library".to_string()]),
+            ..Default::default()
+        };
+
+        let clean_spanish = BookMetadataResponse {
+            title: Some("Don Quijote de la Mancha".to_string()),
+            languages: Some(vec!["es".to_string()]),
+            description: Some(
+                "Esta edición conmemorativa reproduce el texto crítico y las notas sobre la novela más célebre de la literatura española."
+                    .to_string(),
+            ),
+            sources: Some(vec!["google_books".to_string()]),
+            ..Default::default()
+        };
+
+        let only_mixed = merge_ordered_results(vec![mixed_provider.clone()], Some("es")).unwrap();
+        assert_eq!(only_mixed.description, None);
+
+        let merged =
+            merge_ordered_results(vec![mixed_provider, clean_spanish], Some("es")).unwrap();
+        assert!(
+            merged
+                .description
+                .as_deref()
+                .is_some_and(|d| d.starts_with("Esta edición conmemorativa"))
+        );
+    }
 }

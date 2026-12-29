@@ -670,79 +670,112 @@ fn canonical_stopword_lang(code: &str) -> Option<&'static str> {
     }
 }
 
-pub fn description_matches_language(text: &str, target_lang: &str) -> bool {
-    let Some(target) = canonical_stopword_lang(target_lang) else {
-        return true;
-    };
+const LANGUAGE_PROFILES: [(&str, &[&str]); 6] = [
+    (
+        "es",
+        &[
+            "el", "la", "los", "las", "del", "una", "uno", "unos", "unas", "con", "por", "para",
+            "como", "pero", "sus", "sobre", "entre", "desde", "esta", "este", "estos", "estas",
+            "tambien", "historia", "novela", "libro", "vida", "mundo", "edicion", "obra", "cuenta",
+            "traves", "hacia", "donde", "cuando", "quien", "todo", "todos", "todas", "mas", "sin",
+            "nos", "muy", "fue", "son", "ser", "era", "han", "hay",
+        ],
+    ),
+    (
+        "en",
+        &[
+            "the", "and", "of", "to", "in", "is", "that", "with", "for", "from", "his", "her",
+            "this", "which", "about", "into", "their", "was", "were", "book", "novel", "story",
+            "an", "by", "are", "who", "through", "between", "after", "before", "edition",
+            "classic", "presents", "explores", "follows", "tells", "life", "world", "they", "them",
+            "its", "when", "where", "been", "have", "has", "had", "not", "but", "out", "all",
+            "new", "one", "two", "first", "most", "also", "more", "than", "other",
+        ],
+    ),
+    (
+        "fr",
+        &[
+            "les", "des", "une", "dans", "pour", "avec", "qui", "est", "sur", "par", "son",
+            "cette", "mais", "aux", "plus", "roman", "histoire", "vie",
+        ],
+    ),
+    (
+        "de",
+        &[
+            "der", "die", "das", "und", "ein", "eine", "mit", "von", "fur", "auf", "aus", "ist",
+            "nicht", "sich", "dem", "den", "buch", "roman",
+        ],
+    ),
+    (
+        "pt",
+        &[
+            "uma", "com", "para", "por", "dos", "das", "nao", "mais", "como", "seu", "sua",
+            "sobre", "livro", "historia",
+        ],
+    ),
+    (
+        "it",
+        &[
+            "gli", "delle", "della", "una", "con", "per", "che", "nel", "nella", "dal", "suo",
+            "sua", "libro", "storia", "romanzo",
+        ],
+    ),
+];
 
-    let words = comparable_words(text);
-    if words.len() < 12 {
-        return true;
+fn is_foreign_words(words: &[String], target: &str) -> bool {
+    if words.len() < 5 {
+        return false;
     }
 
-    let profiles: [(&str, &[&str]); 6] = [
-        (
-            "es",
-            &[
-                "el", "la", "los", "las", "del", "una", "uno", "con", "por", "para", "como",
-                "pero", "sus", "sobre", "entre", "desde", "esta", "este", "tambien", "historia",
-                "novela", "libro", "vida", "mundo",
-            ],
-        ),
-        (
-            "en",
-            &[
-                "the", "and", "of", "to", "in", "is", "that", "with", "for", "from", "his", "her",
-                "this", "which", "about", "into", "their", "was", "were", "book", "novel", "story",
-            ],
-        ),
-        (
-            "fr",
-            &[
-                "les", "des", "une", "dans", "pour", "avec", "qui", "est", "sur", "par", "son",
-                "cette", "mais", "aux", "plus", "roman", "histoire", "vie",
-            ],
-        ),
-        (
-            "de",
-            &[
-                "der", "die", "das", "und", "ein", "eine", "mit", "von", "fur", "auf", "aus",
-                "ist", "nicht", "sich", "dem", "den", "buch", "roman",
-            ],
-        ),
-        (
-            "pt",
-            &[
-                "uma", "com", "para", "por", "dos", "das", "nao", "mais", "como", "seu", "sua",
-                "sobre", "livro", "historia",
-            ],
-        ),
-        (
-            "it",
-            &[
-                "gli", "delle", "della", "una", "con", "per", "che", "nel", "nella", "dal", "suo",
-                "sua", "libro", "storia", "romanzo",
-            ],
-        ),
-    ];
-
     let mut counts: [usize; 6] = [0; 6];
-    for word in &words {
-        for (idx, (_, stopwords)) in profiles.iter().enumerate() {
+    for word in words {
+        for (idx, (_, stopwords)) in LANGUAGE_PROFILES.iter().enumerate() {
             if stopwords.contains(&word.as_str()) {
                 counts[idx] += 1;
             }
         }
     }
 
-    let target_idx = profiles
+    let target_idx = LANGUAGE_PROFILES
         .iter()
         .position(|(lang, _)| *lang == target)
         .unwrap_or(0);
     let target_hits = counts[target_idx];
 
     for (idx, &foreign_hits) in counts.iter().enumerate() {
-        if idx != target_idx && foreign_hits >= 3 && foreign_hits >= target_hits * 2 + 2 {
+        if idx != target_idx
+            && ((foreign_hits >= 2 && target_hits == 0)
+                || (foreign_hits >= 3 && foreign_hits >= target_hits * 2 + 2))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+pub fn description_matches_language(text: &str, target_lang: &str) -> bool {
+    let Some(target) = canonical_stopword_lang(target_lang) else {
+        return true;
+    };
+
+    let words = comparable_words(text);
+    if is_foreign_words(&words, target) {
+        return false;
+    }
+
+    // Reject descriptions that prepend a foreign summary before a target-language quote.
+    if words.len() >= 25 && is_foreign_words(&words[..25], target) {
+        return false;
+    }
+
+    for paragraph in text.split('\n') {
+        let trimmed = paragraph.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let para_words = comparable_words(trimmed);
+        if is_foreign_words(&para_words, target) {
             return false;
         }
     }
@@ -1008,6 +1041,25 @@ mod tests {
         assert!(!description_matches_language(french, "es"));
         assert!(description_matches_language(english, "en"));
         assert!(!description_matches_language(spanish, "en"));
+    }
+
+    #[test]
+    fn rejects_mixed_language_and_short_foreign_descriptions() {
+        let mixed = "Presents the classic Spanish tale of chivalry and abiding optimism, depicting the exploits of a knight who attempts to bring justice and truth to the world, accompanied by essays, notes, and a study of Cervantes's language. \"Esta edición reproduce el texto crítico y las notas de Francisco Rico, a su vez coordinador del volumen, y se completa con estudios de escritores y filólogos. Como novedad, la presente edición cuenta con un prólogo de Darío Villanueva, escrito especialmente para la ocasión.\"--Casadellibro.";
+
+        assert!(!description_matches_language(mixed, "es"));
+
+        let bilingual_paragraphs = "Esta edición en castellano recoge el texto completo con notas del editor.\nThis edition also includes an introduction written in English for readers.";
+        assert!(!description_matches_language(bilingual_paragraphs, "es"));
+
+        let short_english = "A classic tale of magic and adventure in the ancient world.";
+        assert!(!description_matches_language(short_english, "es"));
+
+        let spanish_with_english_title = "Esta edición en castellano recoge la célebre novela The Lord of the Rings con nuevas ilustraciones y notas del traductor.";
+        assert!(description_matches_language(
+            spanish_with_english_title,
+            "es"
+        ));
     }
 
     #[test]
