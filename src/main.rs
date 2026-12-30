@@ -76,7 +76,6 @@ async fn main() {
         .await
         .expect("Failed to create pool");
 
-    // Run migrations automatically on startup
     sqlx::migrate!("./migrations")
         .run(&pool)
         .await
@@ -151,7 +150,10 @@ async fn main() {
     let app = Router::new()
         .route("/auth/login", post(handlers::login))
         .route("/api/users", get(handlers::list_users))
-        .route("/api/users/me", put(handlers::update_profile))
+        .route(
+            "/api/users/me",
+            put(handlers::update_profile).delete(handlers::delete_account),
+        )
         .route(
             "/api/users/me/preferences",
             get(handlers::get_user_preferences)
@@ -238,11 +240,10 @@ mod tests {
         assert!(parse_allowed_origins(None).is_empty());
         assert!(parse_allowed_origins(Some("  ,  ")).is_empty());
 
-        let parsed = parse_allowed_origins(Some(
-            "https://homelibrary.lan.iagofernandez.dev, http://localhost:5173, ",
-        ));
+        let parsed =
+            parse_allowed_origins(Some("https://library.example.com, http://localhost:5173, "));
         assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0], "https://homelibrary.lan.iagofernandez.dev");
+        assert_eq!(parsed[0], "https://library.example.com");
         assert_eq!(parsed[1], "http://localhost:5173");
     }
 }

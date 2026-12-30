@@ -1,42 +1,43 @@
 # Contributing
 
-Thank you for your interest in improving the Home Library API. This repository strictly adheres to modern Rust engineering standards, prioritizing memory safety, compile-time verification, and architectural cleanliness.
+Thank you for contributing to Home Library API. Changes should prioritize memory safety, clear error handling, and minimal complexity.
 
 ## Engineering Standards
 
-To maintain a robust backend architecture, all contributions must adhere to the following:
-
-* **Idiomatic Rust (Edition 2024):** Use modern language features such as let-chaining. Ensure all code passes `cargo fmt` and `cargo clippy` without warnings.
-* **Clean Code Philosophy:** The code must be self-documenting through expressive variable naming, strict typing, and modularity. Avoid writing redundant comments that explain *what* the code does. Comments should only be used to explain *why* a highly complex or unusual architectural decision was made.
-* **Error Handling:** Never use `.unwrap()` or `.expect()` in production business logic. Propagate errors gracefully using the `?` operator and map them to appropriate Axum HTTP Status Codes.
-* **Separation of Concerns:** Maintain the structural integrity of the project. Network routing belongs in `handlers.rs`, database interactions in `repository.rs`, and external requests in `integration.rs`.
+* **Idiomatic Rust (Edition 2024):** Use standard language idioms and ensure code passes `cargo fmt` and `cargo clippy --all-targets -- -D warnings` without warnings.
+* **Minimal Comments:** Rely on clear naming and strict typing. Use comments only to explain non-obvious invariants or constraints, and keep single-line comments free of trailing periods or numbered prefixes.
+* **Error Handling:** Avoid `.unwrap()` and `.expect()` in request handlers and repository logic. Propagate errors with `?` and map them to explicit Axum HTTP status codes.
+* **Separation of Concerns:** Keep HTTP routing and serialization in `handlers.rs`, database queries and transactions in `repository.rs`, external HTTP clients in `integration.rs`, and pure parsing or normalization helpers in `metadata_utils.rs`.
 
 ## Development Workflow
 
 1. **Fork and Clone** the repository.
-2. **Branching Strategy:**
-   * `feat/`: New endpoints, query engine capabilities, or DTO expansions.
-   * `fix/`: Resolution of SQL mapping errors, parsing bugs, or network timeouts.
-   * `refactor/`: Code optimization, trait implementation, or dependency updates.
-   * `docs/`: Content updates to technical documentation.
-3. **Validation:** Ensure the project compiles flawlessly and passes all static analysis tools before pushing code.
+2. **Branching Strategy:** Create a focused branch from an up-to-date `main` using a descriptive prefix:
+   * `feat/`: New endpoints, query capabilities, or DTO expansions.
+   * `fix/`: Bug fixes in authorization, SQL queries, parsing, or external requests.
+   * `refactor/`: Structural cleanup, helper extraction, or performance work.
+   * `chore/`: Dependency, Docker, formatting, or maintenance updates.
+   * `docs/`: Documentation updates.
+3. **Validation:** Run the same checks executed by CI before pushing:
    ```bash
-   cargo fmt
-   cargo clippy -- -D warnings
-   cargo check
+   cargo fmt --check
+   cargo clippy --all-targets -- -D warnings
+   cargo check --all-targets
+   cargo test
    ```
 
 ## Commit Guidelines
 
-We use **Conventional Commits** to maintain a clean, semantic, and easily traceable history:
+Use Conventional Commits in English without forced scopes:
 
-* `feat(database): implement generic dynamic query builder`
-* `fix(network): correct metadata proxy timeout handling`
-* `refactor(core): optimize nested conditionals with let chaining`
-* `chore(repository): update docker infrastructure`
+* `feat: add library ownership transfer endpoint`
+* `fix: reject mixed-language metadata descriptions`
+* `refactor: deduplicate cover URL normalization helpers`
+* `chore: update Docker dependency caching layer`
 
 ## Pull Request Process
 
-* Provide a clear, bulleted description of the modifications using the infinitive tense.
-* Ensure your changes do not introduce new warnings or compilation errors.
-* Squash intermediate commits to keep the repository history linear and atomic.
+* Use a Conventional Commit title in English.
+* Write the description as a bulleted list using imperative verbs, ending each bullet with a period.
+* Ensure formatting, Clippy, compilation, and tests pass without warnings.
+* Keep commits atomic and branches focused on a single concern.

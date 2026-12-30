@@ -16,9 +16,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY migrations ./migrations
 COPY fonts ./fonts
-COPY .sqlx ./.sqlx
 
-ENV SQLX_OFFLINE=true
 RUN cargo build --release --locked
 
 FROM debian:bookworm-slim

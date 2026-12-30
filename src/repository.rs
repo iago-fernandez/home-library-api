@@ -35,6 +35,41 @@ pub enum TransferLibraryError {
 }
 
 #[derive(Debug)]
+pub enum DeleteLibraryError {
+    BadRequest(String),
+    Unauthorized,
+    Forbidden,
+    NotFound,
+    Conflict(String),
+    Database(sqlx::Error),
+}
+
+#[derive(Debug)]
+pub enum DeleteAccountError {
+    BadRequest(String),
+    Unauthorized,
+    NotFound,
+    Database(sqlx::Error),
+}
+
+fn can_relinquish_owned_library(owned_count: usize) -> bool {
+    owned_count > 1
+}
+
+async fn verify_user_password(
+    pool: &PgPool,
+    user_id: Uuid,
+    password: &str,
+) -> Result<Option<bool>, sqlx::Error> {
+    let password_hash: Option<String> =
+        sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(password_hash.map(|hash| crate::auth::verify_password(&hash, password)))
+}
+
+#[derive(Debug)]
 pub enum BookMutationError {
     BadRequest(String),
     Forbidden(String),
@@ -792,7 +827,7 @@ fn remove_local_cover_file_in(base_dir: &std::path::Path, cover_url: &str) {
     };
     let _ = std::fs::remove_file(&local_path);
 
-    // Clean up empty sharded subdirectories without touching base_dir itself.
+    // Clean up empty sharded subdirectories without touching base_dir itself
     let mut current = local_path.parent();
     while let Some(dir) = current {
         if dir == base_dir {
@@ -1546,27 +1581,125 @@ pub async fn delete_library(
     pool: &PgPool,
     library_id: Uuid,
     user_id: Uuid,
-) -> Result<u64, sqlx::Error> {
+    password: &str,
+) -> Result<(), DeleteLibraryError> {
+    if password.is_empty() {
+        return Err(DeleteLibraryError::BadRequest(
+            "Password confirmation is required".to_string(),
+        ));
+    }
+
+    match verify_user_password(pool, user_id, password)
+        .await
+        .map_err(DeleteLibraryError::Database)?
+    {
+        Some(true) => {}
+        Some(false) | None => return Err(DeleteLibraryError::Unauthorized),
+    }
+
+    let mut tx = pool.begin().await.map_err(DeleteLibraryError::Database)?;
+
+    // Lock all libraries owned by the user in deterministic order to avoid deadlocks with concurrent mutations
+    let owned_ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM libraries WHERE owner_id = $1 ORDER BY id FOR UPDATE")
+            .bind(user_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(DeleteLibraryError::Database)?;
+
+    if !owned_ids.contains(&library_id) {
+        let existing_owner: Option<Uuid> =
+            sqlx::query_scalar("SELECT owner_id FROM libraries WHERE id = $1")
+                .bind(library_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(DeleteLibraryError::Database)?;
+        return match existing_owner {
+            None => Err(DeleteLibraryError::NotFound),
+            Some(_) => Err(DeleteLibraryError::Forbidden),
+        };
+    }
+
+    if !can_relinquish_owned_library(owned_ids.len()) {
+        return Err(DeleteLibraryError::Conflict(
+            "Cannot delete your only owned library".to_string(),
+        ));
+    }
+
     let cover_urls: Vec<String> = sqlx::query_scalar(
         "SELECT cover_url FROM books WHERE library_id = $1 AND cover_url LIKE '/static/%'",
     )
     .bind(library_id)
-    .fetch_all(pool)
-    .await?;
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(DeleteLibraryError::Database)?;
 
-    let result = sqlx::query("DELETE FROM libraries WHERE id = $1 AND owner_id = $2")
+    sqlx::query("DELETE FROM libraries WHERE id = $1 AND owner_id = $2")
         .bind(library_id)
         .bind(user_id)
-        .execute(pool)
-        .await?;
+        .execute(&mut *tx)
+        .await
+        .map_err(DeleteLibraryError::Database)?;
 
-    if result.rows_affected() > 0 {
-        for cover_url in cover_urls {
-            remove_local_cover_if_unreferenced(pool, &cover_url).await;
-        }
+    tx.commit().await.map_err(DeleteLibraryError::Database)?;
+
+    for cover_url in cover_urls {
+        remove_local_cover_if_unreferenced(pool, &cover_url).await;
     }
 
-    Ok(result.rows_affected())
+    Ok(())
+}
+
+pub async fn delete_user_account(
+    pool: &PgPool,
+    user_id: Uuid,
+    password: &str,
+) -> Result<(), DeleteAccountError> {
+    if password.is_empty() {
+        return Err(DeleteAccountError::BadRequest(
+            "Password confirmation is required".to_string(),
+        ));
+    }
+
+    match verify_user_password(pool, user_id, password)
+        .await
+        .map_err(DeleteAccountError::Database)?
+    {
+        None => return Err(DeleteAccountError::NotFound),
+        Some(false) => return Err(DeleteAccountError::Unauthorized),
+        Some(true) => {}
+    }
+
+    let mut tx = pool.begin().await.map_err(DeleteAccountError::Database)?;
+
+    let cover_urls: Vec<String> = sqlx::query_scalar(
+        "SELECT b.cover_url
+         FROM books b
+         JOIN libraries l ON l.id = b.library_id
+         WHERE l.owner_id = $1 AND b.cover_url LIKE '/static/%'",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(DeleteAccountError::Database)?;
+
+    let result = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(DeleteAccountError::Database)?;
+
+    if result.rows_affected() == 0 {
+        return Err(DeleteAccountError::NotFound);
+    }
+
+    tx.commit().await.map_err(DeleteAccountError::Database)?;
+
+    for cover_url in cover_urls {
+        remove_local_cover_if_unreferenced(pool, &cover_url).await;
+    }
+
+    Ok(())
 }
 
 pub async fn get_library_members(
@@ -1731,40 +1864,42 @@ pub async fn transfer_library_ownership(
         ));
     }
 
-    let password_hash: Option<String> =
-        sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
-            .bind(requester_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(TransferLibraryError::Database)?;
-
-    let password_hash = match password_hash {
-        Some(hash) => hash,
-        None => return Err(TransferLibraryError::Unauthorized),
-    };
-    if !crate::auth::verify_password(&password_hash, &payload.password) {
-        return Err(TransferLibraryError::Unauthorized);
+    match verify_user_password(pool, requester_id, &payload.password)
+        .await
+        .map_err(TransferLibraryError::Database)?
+    {
+        Some(true) => {}
+        Some(false) | None => return Err(TransferLibraryError::Unauthorized),
     }
 
     let mut tx = pool.begin().await.map_err(TransferLibraryError::Database)?;
 
-    let current_owner_id: Option<Uuid> =
-        sqlx::query_scalar("SELECT owner_id FROM libraries WHERE id = $1 FOR UPDATE")
-            .bind(library_id)
-            .fetch_optional(&mut *tx)
+    let owned_ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM libraries WHERE owner_id = $1 ORDER BY id FOR UPDATE")
+            .bind(requester_id)
+            .fetch_all(&mut *tx)
             .await
             .map_err(TransferLibraryError::Database)?;
 
-    let current_owner_id = match current_owner_id {
-        Some(id) => id,
-        None => {
-            return Err(TransferLibraryError::NotFound(
+    if !owned_ids.contains(&library_id) {
+        let existing_owner: Option<Uuid> =
+            sqlx::query_scalar("SELECT owner_id FROM libraries WHERE id = $1")
+                .bind(library_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(TransferLibraryError::Database)?;
+        return match existing_owner {
+            None => Err(TransferLibraryError::NotFound(
                 "Library not found".to_string(),
-            ));
-        }
-    };
-    if current_owner_id != requester_id {
-        return Err(TransferLibraryError::Forbidden);
+            )),
+            Some(_) => Err(TransferLibraryError::Forbidden),
+        };
+    }
+
+    if !can_relinquish_owned_library(owned_ids.len()) {
+        return Err(TransferLibraryError::Conflict(
+            "Cannot transfer your only owned library".to_string(),
+        ));
     }
 
     let target_user: Option<UserDto> = sqlx::query_as::<_, UserDto>(
@@ -2179,5 +2314,13 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn prevents_relinquishing_last_owned_library() {
+        assert!(!can_relinquish_owned_library(0));
+        assert!(!can_relinquish_owned_library(1));
+        assert!(can_relinquish_owned_library(2));
+        assert!(can_relinquish_owned_library(5));
     }
 }
