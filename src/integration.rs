@@ -2656,7 +2656,7 @@ mod tests {
         assert!(!is_public_ip("127.0.0.1".parse().unwrap()));
         assert!(!is_public_ip("10.0.0.1".parse().unwrap()));
         assert!(!is_public_ip("172.16.0.5".parse().unwrap()));
-        assert!(!is_public_ip("192.168.1.200".parse().unwrap()));
+        assert!(!is_public_ip("192.168.1.10".parse().unwrap()));
         assert!(!is_public_ip("169.254.169.254".parse().unwrap()));
         assert!(!is_public_ip("100.64.0.1".parse().unwrap()));
         assert!(!is_public_ip("::1".parse().unwrap()));
@@ -2671,8 +2671,8 @@ mod tests {
         assert!(validate_remote_cover_url("http://covers.openlibrary.org/b/id/1-L.jpg").is_err());
         assert!(validate_remote_cover_url("file:///etc/passwd").is_err());
         assert!(validate_remote_cover_url("https://localhost/cover.jpg").is_err());
-        assert!(validate_remote_cover_url("https://raspberry.local/cover.jpg").is_err());
-        assert!(validate_remote_cover_url("https://192.168.1.200/cover.jpg").is_err());
+        assert!(validate_remote_cover_url("https://device.local/cover.jpg").is_err());
+        assert!(validate_remote_cover_url("https://192.168.1.10/cover.jpg").is_err());
         assert!(validate_remote_cover_url("https://user:pass@example.com/a.jpg").is_err());
     }
 

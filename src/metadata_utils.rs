@@ -764,7 +764,7 @@ pub fn description_matches_language(text: &str, target_lang: &str) -> bool {
         return false;
     }
 
-    // Reject descriptions that prepend a foreign summary before a target-language quote.
+    // Reject descriptions that prepend a foreign summary before a target-language quote
     if words.len() >= 25 && is_foreign_words(&words[..25], target) {
         return false;
     }

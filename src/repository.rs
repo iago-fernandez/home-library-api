@@ -792,7 +792,7 @@ fn remove_local_cover_file_in(base_dir: &std::path::Path, cover_url: &str) {
     };
     let _ = std::fs::remove_file(&local_path);
 
-    // Clean up empty sharded subdirectories without touching base_dir itself.
+    // Clean up empty sharded subdirectories without touching base_dir itself
     let mut current = local_path.parent();
     while let Some(dir) = current {
         if dir == base_dir {

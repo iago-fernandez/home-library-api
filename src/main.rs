@@ -238,11 +238,10 @@ mod tests {
         assert!(parse_allowed_origins(None).is_empty());
         assert!(parse_allowed_origins(Some("  ,  ")).is_empty());
 
-        let parsed = parse_allowed_origins(Some(
-            "https://homelibrary.lan.iagofernandez.dev, http://localhost:5173, ",
-        ));
+        let parsed =
+            parse_allowed_origins(Some("https://library.example.com, http://localhost:5173, "));
         assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0], "https://homelibrary.lan.iagofernandez.dev");
+        assert_eq!(parsed[0], "https://library.example.com");
         assert_eq!(parsed[1], "http://localhost:5173");
     }
 }
