@@ -151,7 +151,10 @@ async fn main() {
     let app = Router::new()
         .route("/auth/login", post(handlers::login))
         .route("/api/users", get(handlers::list_users))
-        .route("/api/users/me", put(handlers::update_profile))
+        .route(
+            "/api/users/me",
+            put(handlers::update_profile).delete(handlers::delete_account),
+        )
         .route(
             "/api/users/me/preferences",
             get(handlers::get_user_preferences)

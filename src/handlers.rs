@@ -18,8 +18,8 @@ use crate::{
     models::{
         AuthRequest, AuthResponse, BatchDeleteRequest, Book, BookFilterQuery, BookMetadataResponse,
         CreateBookDto, CreateLibraryDto, DuplicateGroup, ExportRequest, Library, LibraryMember,
-        PaginatedBooks, ShareLibraryDto, TransferLibraryDto, UpdateBookPartialDto,
-        UpdateLibraryDto, UpdateUserDto, UserDto,
+        PaginatedBooks, PasswordConfirmationDto, ShareLibraryDto, TransferLibraryDto,
+        UpdateBookPartialDto, UpdateLibraryDto, UpdateUserDto, UserDto,
     },
     repository,
 };
@@ -238,6 +238,26 @@ pub async fn update_profile(
         Ok(StatusCode::OK)
     } else {
         Err((StatusCode::NOT_FOUND, "User not found".to_string()))
+    }
+}
+
+pub async fn delete_account(
+    claims: Claims,
+    State(pool): State<PgPool>,
+    Json(payload): Json<PasswordConfirmationDto>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    match repository::delete_user_account(&pool, claims.sub, &payload.password).await {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(repository::DeleteAccountError::BadRequest(msg)) => Err((StatusCode::BAD_REQUEST, msg)),
+        Err(repository::DeleteAccountError::Unauthorized) => {
+            Err((StatusCode::UNAUTHORIZED, "Invalid password".to_string()))
+        }
+        Err(repository::DeleteAccountError::NotFound) => {
+            Err((StatusCode::NOT_FOUND, "User not found".to_string()))
+        }
+        Err(repository::DeleteAccountError::Database(err)) => {
+            Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+        }
     }
 }
 
@@ -1054,16 +1074,25 @@ pub async fn delete_library(
     claims: Claims,
     State(pool): State<PgPool>,
     Path(id): Path<Uuid>,
-) -> Result<StatusCode, StatusCode> {
-    match repository::delete_library(&pool, id, claims.sub).await {
-        Ok(affected) => {
-            if affected > 0 {
-                Ok(StatusCode::NO_CONTENT)
-            } else {
-                Err(StatusCode::NOT_FOUND)
-            }
+    Json(payload): Json<PasswordConfirmationDto>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    match repository::delete_library(&pool, id, claims.sub, &payload.password).await {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(repository::DeleteLibraryError::BadRequest(msg)) => Err((StatusCode::BAD_REQUEST, msg)),
+        Err(repository::DeleteLibraryError::Unauthorized) => {
+            Err((StatusCode::UNAUTHORIZED, "Invalid password".to_string()))
         }
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Err(repository::DeleteLibraryError::Forbidden) => Err((
+            StatusCode::FORBIDDEN,
+            "Only the library owner can delete a library".to_string(),
+        )),
+        Err(repository::DeleteLibraryError::NotFound) => {
+            Err((StatusCode::NOT_FOUND, "Library not found".to_string()))
+        }
+        Err(repository::DeleteLibraryError::Conflict(msg)) => Err((StatusCode::CONFLICT, msg)),
+        Err(repository::DeleteLibraryError::Database(err)) => {
+            Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+        }
     }
 }
 

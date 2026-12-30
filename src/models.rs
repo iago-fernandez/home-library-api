@@ -29,6 +29,11 @@ pub struct UpdateUserDto {
     pub password: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct PasswordConfirmationDto {
+    pub password: String,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Serialize, Deserialize, FromRow)]
 pub struct Library {
