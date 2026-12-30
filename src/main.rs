@@ -76,7 +76,6 @@ async fn main() {
         .await
         .expect("Failed to create pool");
 
-    // Run migrations automatically on startup
     sqlx::migrate!("./migrations")
         .run(&pool)
         .await

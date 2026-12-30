@@ -34,7 +34,6 @@ pub struct PasswordConfirmationDto {
     pub password: String,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Serialize, Deserialize, FromRow)]
 pub struct Library {
     pub id: Uuid,
